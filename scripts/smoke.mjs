@@ -29,7 +29,10 @@ const request = (path, { method = 'GET', cookie, payload, requestOrigin = origin
 
 const home = await request('/');
 assert.equal(home.status, 200);
-assert.match(await home.text(), /打开计算器示例/);
+const markup = await home.text();
+assert.match(markup, /Atoms Demo/);
+assert.match(markup, /打开计算器示例/);
+assert.match(markup, />生成网页<\/button>/);
 assert.equal((await (await request('/api/status')).json()).configured, false);
 const firstResponse = await request('/api/projects', { method: 'POST' });
 const cookie = firstResponse.headers.get('Set-Cookie').split(';')[0];

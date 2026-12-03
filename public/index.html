@@ -3,13 +3,13 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>网页工坊</title>
+  <title>网页工坊 · Atoms Demo</title>
   <link rel="stylesheet" href="/styles.css">
   <script type="module" src="/app.js"></script>
 </head>
 <body>
   <header class="topbar">
-    <div class="brand"><span class="brand-mark" aria-hidden="true">&lt;/&gt;</span><h1>网页工坊</h1></div>
+    <div class="brand"><span class="brand-mark" aria-hidden="true">&lt;/&gt;</span><h1>网页工坊 <span class="brand-caption">Atoms Demo</span></h1></div>
     <div class="project-actions">
       <label for="project-list" class="visually-hidden">打开项目</label>
       <select id="project-list" aria-label="打开项目" disabled></select>
@@ -18,11 +18,11 @@
   </header>
   <main class="workspace">
     <section class="panel chat" aria-labelledby="chat-title">
-      <div class="panel-head"><h2 id="chat-title">构建对话</h2><span id="model-status" class="muted" role="status"></span></div>
-      <div class="timeline" id="timeline" role="log" aria-label="生成记录">
+      <div class="panel-head"><h2 id="chat-title">对话</h2><span id="model-status" class="muted" role="status"></span></div>
+      <div class="timeline" id="timeline" role="log" aria-label="项目对话">
         <div id="intro" class="intro">
-          <p class="intro-title">描述一个想做的网页</p>
-          <p class="muted">生成后可以直接试用，也可以继续对话修改代码。</p>
+          <p class="intro-title">你想做一个什么网页？</p>
+          <p class="muted">说说它要做什么。生成后直接试用，有想改的地方就继续说。</p>
           <div class="examples" aria-label="示例需求">
             <button id="open-example" type="button" disabled>打开计算器示例</button>
             <button type="button" data-prompt="做一个带税费和折扣的报价计算器，金额输入变化时实时更新总价。">报价计算器</button>
@@ -31,9 +31,9 @@
         </div>
       </div>
       <form id="compose" class="compose">
-        <label for="prompt" class="visually-hidden">网页需求</label>
-        <textarea id="prompt" rows="3" maxlength="2500" placeholder="描述要创建或修改的内容…" required></textarea>
-        <div class="compose-footer"><span class="muted">Ctrl + Enter 发送</span><button id="submit" type="submit" disabled>开始构建</button></div>
+        <label for="prompt" class="visually-hidden">描述你想做的网页</label>
+        <textarea id="prompt" rows="3" maxlength="2500" placeholder="例如，做一个能按人数分摊的费用计算器…" required></textarea>
+        <div class="compose-footer"><span class="muted">Ctrl + Enter 发送</span><button id="submit" type="submit" disabled>生成网页</button></div>
       </form>
     </section>
     <section class="panel artifact" aria-label="项目产物">
@@ -42,19 +42,19 @@
           <button id="show-preview" aria-controls="preview" aria-pressed="true" type="button">预览</button>
           <button id="show-code" aria-controls="editor" aria-pressed="false" type="button">源码</button>
         </div>
-        <span id="build-status" class="muted" role="status">空项目</span>
+        <span id="build-status" class="muted" role="status"></span>
       </div>
       <div id="preview" class="preview">
         <div id="preview-error" class="runtime-error" role="status" hidden></div>
         <div id="preview-empty" class="empty">
           <span class="window-icon" aria-hidden="true"><span></span></span>
           <p>应用预览</p>
-          <span class="muted">构建通过后，可以在这里操作网页。</span>
+          <span class="muted">生成的网页会出现在这里，可以直接点击和试用。</span>
         </div>
       </div>
       <div id="editor" class="editor" hidden>
         <nav id="file-list" aria-label="项目文件"></nav>
-        <pre id="file-source" tabindex="0">构建完成后可查看源码。</pre>
+        <pre id="file-source" tabindex="0">生成网页后可查看源码。</pre>
       </div>
     </section>
   </main>

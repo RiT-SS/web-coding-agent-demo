@@ -14,6 +14,7 @@ let building = false;
 let lastPreviewFailed = false;
 let activeProjectId = null;
 let modelConfigured = false;
+let trace;
 
 function addMessage(text, kind = '') {
   elements.intro.hidden = true;
@@ -45,7 +46,7 @@ function renderCode() {
     });
     return button;
   }));
-  elements['file-source'].textContent = files[activeFile] ?? '构建完成后可查看源码。';
+  elements['file-source'].textContent = files[activeFile] ?? '生成网页后可查看源码。';
 }
 
 function renderPreview() {
@@ -99,15 +100,34 @@ window.addEventListener('message', (event) => {
   }
 });
 
+function addTraceLine(text) {
+  if (!trace) {
+    const disclosure = document.createElement('details');
+    disclosure.className = 'build-trace';
+    const label = document.createElement('summary');
+    label.textContent = '查看生成过程';
+    trace = document.createElement('ul');
+    disclosure.append(label, trace);
+    elements.timeline.append(disclosure);
+  }
+  const line = document.createElement('li');
+  line.textContent = text;
+  trace.append(line);
+}
+
 function addToolEvent(event) {
   const detail = event.file ? ' · ' + event.file : '';
   const outcome = event.error ? ' · ' + event.error : event.name === 'check_project' ? ' · 通过' : '';
-  addMessage((toolLabels[event.name] || '调用工具') + detail + outcome, 'tool');
+  addTraceLine((toolLabels[event.name] || '调用工具') + detail + outcome);
 }
 
-function addOutcome(summary, changed) {
-  const detail = changed.length ? '\n变更文件 · ' + changed.join('、') : '';
-  addMessage(summary + detail);
+function addOutcome(summary, changed, hadPreview) {
+  if (!changed.length) {
+    addMessage(summary);
+    return;
+  }
+  addTraceLine('变更文件 · ' + changed.join('、'));
+  addMessage(hadPreview ? '已更新，试试预览里的新版本。' : '网页已生成，可以直接试用预览。');
 }
 
 function reportEvent(event) {
@@ -118,13 +138,14 @@ function reportEvent(event) {
   if (event.title) elements['project-list'].selectedOptions[0].textContent = event.title;
   if (event.type === 'error') throw new Error(event.error);
   if (event.type !== 'result') return false;
+  const hadPreview = Boolean(frame);
   if (event.changed.length) {
     files = event.files;
     renderCode();
     renderPreview();
     showView('preview');
   }
-  addOutcome(event.summary, event.changed);
+  addOutcome(event.summary, event.changed, hadPreview);
   return true;
 }
 
@@ -149,6 +170,8 @@ async function consumeBuild(response) {
 
 function setBusy(busy) {
   building = busy;
+  elements.submit.textContent = frame ? '继续修改' : '生成网页';
+  elements.prompt.placeholder = frame ? '例如，加一个按人数分摊的选项…' : '例如，做一个能按人数分摊的费用计算器…';
   elements.submit.disabled = busy || !activeProjectId || !modelConfigured;
   elements['new-project'].disabled = busy;
   elements['open-example'].disabled = busy;
@@ -176,13 +199,22 @@ function showProject(project) {
   elements.timeline.replaceChildren(elements.intro);
   elements.intro.hidden = false;
   elements.prompt.value = '';
+  trace = undefined;
+  let hadPreview = false;
+  if (Object.keys(files).length && !project.turns.length) {
+    addMessage('试试调整计算器的原价、折扣或人数。');
+  }
   for (const turn of project.turns) {
+    trace = undefined;
     addMessage(turn.prompt, 'user');
     turn.events.forEach(addToolEvent);
     if (turn.error) addMessage(turn.error, 'error');
-    else addOutcome(turn.summary, turn.changed);
+    else {
+      addOutcome(turn.summary, turn.changed, hadPreview);
+      hadPreview ||= Boolean(turn.changed.length);
+    }
   }
-  elements['build-status'].textContent = Object.keys(files).length ? '已保存' : '空项目';
+  elements['build-status'].textContent = Object.keys(files).length ? '已保存' : '';
   renderPreview();
   renderCode();
   showView('preview');
@@ -220,7 +252,8 @@ elements.compose.addEventListener('submit', async (event) => {
   if (building || !prompt || !activeProjectId || !modelConfigured) return;
   setBusy(true);
   elements.prompt.value = '';
-  elements['build-status'].textContent = '构建中';
+  trace = undefined;
+  elements['build-status'].textContent = frame ? '正在修改网页…' : '正在生成网页…';
   addMessage(prompt, 'user');
   let failed = false;
   try {
@@ -235,7 +268,7 @@ elements.compose.addEventListener('submit', async (event) => {
     if (!elements.prompt.value) elements.prompt.value = prompt;
   } finally {
     elements['build-status'].textContent = failed ? '本轮未完成' :
-      lastPreviewFailed ? '预览有错误' : frame ? '已通过检查' : '空项目';
+      lastPreviewFailed ? '预览有错误' : frame ? '预览就绪' : '';
     setBusy(false);
     elements.prompt.focus();
   }
@@ -265,7 +298,7 @@ void initializeProjects();
 fetch('/api/status').then((response) => response.json()).then(({ configured }) => {
   modelConfigured = configured;
   elements.submit.disabled = building || !activeProjectId || !configured;
-  elements['model-status'].textContent = configured ? '可使用 GPT 生成' : '在线生成暂不可用';
+  elements['model-status'].textContent = configured ? '' : '在线生成暂不可用';
 }).catch(() => {
   elements['model-status'].textContent = '服务未连接';
 });

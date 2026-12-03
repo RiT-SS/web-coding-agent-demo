@@ -22,6 +22,7 @@ button:focus-visible, textarea:focus-visible, pre:focus-visible { outline: 2px s
 .brand-mark { display: grid; place-items: center; width: 37px; height: 37px; border-radius: 9px; background: #d0f1df; color: #173f32; font: bold 15px ui-monospace, monospace; }
 h1, h2, p { margin: 0; }
 h1 { font-size: 18px; letter-spacing: .035em; }
+.brand-caption { display: block; color: #c0d6ce; font-size: 12px; font-weight: 500; letter-spacing: .025em; }
 h2 { font-size: 15px; }
 .project-actions { display: flex; align-items: center; gap: 8px; min-width: 0; }
 #project-list { width: clamp(108px, 22vw, 210px); min-height: 36px; padding: 6px 8px; border: 1px solid #779087; border-radius: 8px; background: #162a26; color: #f3f8f7; font: inherit; font-size: 14px; }
@@ -58,7 +59,9 @@ textarea { width: 100%; resize: vertical; min-height: 72px; max-height: 200px; b
 pre { margin: 0; padding: 16px; overflow: auto; color: #1e3c31; font: 13px/1.65 ui-monospace, Consolas, monospace; tab-size: 2; }
 .message { padding: 9px 11px; margin-bottom: 9px; border-left: 2px solid #acc4b7; background: #f6faf8; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.55; }
 .message.user { border-color: #667e9e; background: #f1f5fb; }
-.message.tool { border-color: #d7e0e6; background: #f7f9fb; color: #42576c; font-size: 14px; }
+.build-trace { margin: 0 0 9px; padding: 8px 11px; border: 1px solid #d7e0e6; border-radius: 7px; background: #f7f9fb; color: #42576c; font-size: 14px; }
+.build-trace summary { cursor: pointer; }
+.build-trace ul { margin: 7px 0 0; padding-left: 19px; line-height: 1.6; overflow-wrap: anywhere; }
 .message.error, .runtime-error { border-color: #b44d3d; background: #fff1ee; color: #812f24; }
 .runtime-error { padding: 10px 16px; font-size: 14px; overflow-wrap: anywhere; }
 .visually-hidden { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
