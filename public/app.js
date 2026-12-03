@@ -1,0 +1,271 @@
+const elements = Object.fromEntries([
+  'timeline', 'intro', 'model-status', 'compose', 'prompt', 'submit', 'new-project',
+  'show-preview', 'show-code', 'preview', 'preview-empty', 'preview-error', 'editor',
+  'file-list', 'file-source', 'build-status', 'project-list', 'open-example',
+].map((id) => [id, document.getElementById(id)]));
+
+const fileNames = ['index.html', 'style.css', 'app.js'];
+const toolLabels = { list_files: '列出文件', read_file: '读取文件', write_file: '写入文件', check_project: '检查项目' };
+let files = {};
+let activeFile = fileNames[0];
+let frame;
+let previewToken;
+let building = false;
+let lastPreviewFailed = false;
+let activeProjectId = null;
+let modelConfigured = false;
+
+function addMessage(text, kind = '') {
+  elements.intro.hidden = true;
+  const message = document.createElement('p');
+  message.className = 'message ' + kind;
+  message.textContent = text;
+  elements.timeline.append(message);
+  elements.timeline.scrollTop = elements.timeline.scrollHeight;
+}
+
+function showView(view) {
+  const preview = view === 'preview';
+  elements.preview.hidden = !preview;
+  elements.editor.hidden = preview;
+  elements['show-preview'].setAttribute('aria-pressed', String(preview));
+  elements['show-code'].setAttribute('aria-pressed', String(!preview));
+}
+
+function renderCode() {
+  elements['file-list'].replaceChildren(...fileNames.filter((name) => Object.hasOwn(files, name)).map((name) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = name;
+    if (activeFile === name) button.setAttribute('aria-current', 'true');
+    button.addEventListener('click', () => {
+      activeFile = name;
+      renderCode();
+      elements['file-list'].querySelector('[aria-current]')?.focus();
+    });
+    return button;
+  }));
+  elements['file-source'].textContent = files[activeFile] ?? '构建完成后可查看源码。';
+}
+
+function renderPreview() {
+  frame?.remove();
+  frame = undefined;
+  lastPreviewFailed = false;
+  const empty = !Object.hasOwn(files, 'index.html');
+  elements['preview-empty'].hidden = !empty;
+  elements['preview-error'].hidden = true;
+  elements['preview-error'].textContent = '';
+  if (empty) return;
+  previewToken = crypto.randomUUID();
+  const nonce = crypto.randomUUID();
+  const payload = JSON.stringify({ files, token: previewToken }).replaceAll('<', '\\u003c');
+  const bootstrap = [
+    'const project = ' + payload + ';',
+    'const report = (kind, message) => parent.postMessage({preview: project.token, kind, message}, "*");',
+    'addEventListener("error", (event) => report("error", event.message || "预览脚本出错"));',
+    'addEventListener("unhandledrejection", (event) => report("error", String(event.reason)));',
+    'const style = document.createElement("style");',
+    'style.textContent = project.files["style.css"];',
+    'document.head.append(style);',
+    'document.body.innerHTML = project.files["index.html"];',
+    'const script = document.createElement("script");',
+    'script.nonce = document.currentScript.nonce;',
+    'script.textContent = project.files["app.js"];',
+    'document.body.append(script);',
+    'report("ready", "");',
+  ].join('\n');
+  const policy = "default-src 'none'; script-src 'nonce-" + nonce + "'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'";
+  frame = document.createElement('iframe');
+  frame.title = '生成应用预览';
+  frame.setAttribute('sandbox', 'allow-scripts');
+  frame.referrerPolicy = 'no-referrer';
+  frame.srcdoc = '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">' +
+    '<meta name="viewport" content="width=device-width,initial-scale=1">' +
+    '<meta http-equiv="Content-Security-Policy" content="' + policy + '"></head><body>' +
+    '<script nonce="' + nonce + '">' + bootstrap + '</script></body></html>';
+  elements.preview.append(frame);
+}
+
+window.addEventListener('message', (event) => {
+  if (!frame || event.source !== frame.contentWindow || event.origin !== 'null' || event.data?.preview !== previewToken) return;
+  if (event.data.kind === 'error') {
+    lastPreviewFailed = true;
+    elements['preview-error'].textContent = '预览运行错误 · ' + String(event.data.message).slice(0, 260);
+    elements['preview-error'].hidden = false;
+    if (!building) elements['build-status'].textContent = '预览有错误';
+  } else if (event.data.kind === 'ready' && !lastPreviewFailed && !building) {
+    elements['build-status'].textContent = '预览就绪';
+  }
+});
+
+function addToolEvent(event) {
+  const detail = event.file ? ' · ' + event.file : '';
+  const outcome = event.error ? ' · ' + event.error : event.name === 'check_project' ? ' · 通过' : '';
+  addMessage((toolLabels[event.name] || '调用工具') + detail + outcome, 'tool');
+}
+
+function addOutcome(summary, changed) {
+  const detail = changed.length ? '\n变更文件 · ' + changed.join('、') : '';
+  addMessage(summary + detail);
+}
+
+function reportEvent(event) {
+  if (event.type === 'tool') {
+    addToolEvent(event);
+    return false;
+  }
+  if (event.title) elements['project-list'].selectedOptions[0].textContent = event.title;
+  if (event.type === 'error') throw new Error(event.error);
+  if (event.type !== 'result') return false;
+  if (event.changed.length) {
+    files = event.files;
+    renderCode();
+    renderPreview();
+    showView('preview');
+  }
+  addOutcome(event.summary, event.changed);
+  return true;
+}
+
+async function consumeBuild(response) {
+  if (!response.ok) {
+    const payload = await response.json().catch(() => ({}));
+    throw new Error(payload.error || '构建请求失败。');
+  }
+  let buffer = '';
+  let completed = false;
+  for await (const chunk of response.body.pipeThrough(new TextDecoderStream())) {
+    buffer += chunk;
+    const lines = buffer.split('\n');
+    buffer = lines.pop();
+    for (const line of lines) {
+      if (line.trim()) completed = reportEvent(JSON.parse(line)) || completed;
+    }
+  }
+  if (buffer.trim()) completed = reportEvent(JSON.parse(buffer)) || completed;
+  if (!completed) throw new Error('构建连接提前结束，请重试。');
+}
+
+function setBusy(busy) {
+  building = busy;
+  elements.submit.disabled = busy || !activeProjectId || !modelConfigured;
+  elements['new-project'].disabled = busy;
+  elements['open-example'].disabled = busy;
+  elements['project-list'].disabled = busy || !activeProjectId;
+}
+
+async function requestProject(path = '', method = 'GET') {
+  const response = await fetch('/api/projects' + path, { method });
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error || '项目暂时无法打开。');
+  return data;
+}
+
+function showProject(project) {
+  activeProjectId = project.id;
+  let option = Array.from(elements['project-list'].options).find(({ value }) => value === project.id);
+  if (!option) {
+    option = new Option(project.title, project.id);
+    elements['project-list'].prepend(option);
+  }
+  elements['project-list'].value = project.id;
+  history.replaceState(null, '', '#' + project.id);
+  files = project.files;
+  activeFile = fileNames[0];
+  elements.timeline.replaceChildren(elements.intro);
+  elements.intro.hidden = false;
+  elements.prompt.value = '';
+  for (const turn of project.turns) {
+    addMessage(turn.prompt, 'user');
+    turn.events.forEach(addToolEvent);
+    if (turn.error) addMessage(turn.error, 'error');
+    else addOutcome(turn.summary, turn.changed);
+  }
+  elements['build-status'].textContent = Object.keys(files).length ? '已保存' : '空项目';
+  renderPreview();
+  renderCode();
+  showView('preview');
+}
+
+async function selectProject(path, method) {
+  setBusy(true);
+  try {
+    showProject(await requestProject(path, method));
+  } catch (error) {
+    addMessage(error.message, 'error');
+    elements['project-list'].value = activeProjectId ?? '';
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function initializeProjects() {
+  setBusy(true);
+  try {
+    const projects = await requestProject();
+    elements['project-list'].replaceChildren(...projects.map(({ id, title }) => new Option(title, id)));
+    const requested = projects.find(({ id }) => '#' + id === location.hash) ?? projects[0];
+    showProject(requested ? await requestProject('/' + requested.id) : await requestProject('', 'POST'));
+  } catch (error) {
+    addMessage(error.message, 'error');
+  } finally {
+    setBusy(false);
+  }
+}
+
+elements.compose.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const prompt = elements.prompt.value.trim();
+  if (building || !prompt || !activeProjectId || !modelConfigured) return;
+  setBusy(true);
+  elements.prompt.value = '';
+  elements['build-status'].textContent = '构建中';
+  addMessage(prompt, 'user');
+  let failed = false;
+  try {
+    const response = await fetch('/api/generate', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt, projectId: activeProjectId }),
+    });
+    await consumeBuild(response);
+  } catch (error) {
+    failed = true;
+    addMessage(error.message, 'error');
+    if (!elements.prompt.value) elements.prompt.value = prompt;
+  } finally {
+    elements['build-status'].textContent = failed ? '本轮未完成' :
+      lastPreviewFailed ? '预览有错误' : frame ? '已通过检查' : '空项目';
+    setBusy(false);
+    elements.prompt.focus();
+  }
+});
+
+elements.prompt.addEventListener('keydown', (event) => {
+  if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.isComposing) {
+    event.preventDefault();
+    elements.compose.requestSubmit();
+  }
+});
+elements.intro.querySelectorAll('[data-prompt]').forEach((button) => {
+  button.addEventListener('click', () => {
+    elements.prompt.value = button.dataset.prompt;
+    elements.prompt.focus();
+  });
+});
+elements['show-preview'].addEventListener('click', () => showView('preview'));
+elements['show-code'].addEventListener('click', () => showView('code'));
+elements['new-project'].addEventListener('click', () => void selectProject('', 'POST'));
+elements['open-example'].addEventListener('click', () => void selectProject('?example=quote', 'POST'));
+elements['project-list'].addEventListener('change', () => {
+  void selectProject('/' + elements['project-list'].value, 'GET');
+});
+
+void initializeProjects();
+fetch('/api/status').then((response) => response.json()).then(({ configured }) => {
+  modelConfigured = configured;
+  elements.submit.disabled = building || !activeProjectId || !configured;
+  elements['model-status'].textContent = configured ? '可使用 GPT 生成' : '在线生成暂不可用';
+}).catch(() => {
+  elements['model-status'].textContent = '服务未连接';
+});
