@@ -1,5 +1,6 @@
 import { parse } from 'acorn';
 import { askModel } from './model.mjs';
+import { findInvalidFileReference } from './references.mjs';
 
 export const files = ['index.html', 'style.css', 'app.js'];
 const maxFileLength = 24_000;
@@ -35,6 +36,8 @@ function checkProject(project) {
   if (/\son[a-z]+\s*=/i.test(project['index.html'])) {
     return { error: '将 HTML 内联事件改为 app.js 中的事件监听器。' };
   }
+  const referenceError = findInvalidFileReference(project['index.html'], project['style.css']);
+  if (referenceError) return { error: referenceError };
   try {
     parse(project['app.js'], { ecmaVersion: 'latest', sourceType: 'script' });
   } catch (error) {

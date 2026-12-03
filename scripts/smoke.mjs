@@ -2,6 +2,14 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import site from '../dist/server/index.js';
+import { findInvalidFileReference } from '../worker/references.mjs';
+
+assert.match(findInvalidFileReference('<img src="./missing.png">', ''), /未提供的本地文件.*missing\.png/);
+assert.match(findInvalidFileReference('<a href="another.html">打开</a>', ''), /another\.html/);
+assert.match(findInvalidFileReference('<div style="background:url(./panel.png)"></div>', ''), /panel\.png/);
+assert.match(findInvalidFileReference('<main></main>', '@import "./extra.css";'), /@import/);
+assert.equal(findInvalidFileReference('<!-- <img src="x.png"> --><a href="#result">跳转</a>', '.note::before {content:"url(x.png)"}'), null);
+assert.equal(findInvalidFileReference('<img src="data:image/png;base64,AA==">', ''), null);
 
 const sqlite = new DatabaseSync(':memory:');
 sqlite.exec(readFileSync('drizzle/0000_workspace.sql', 'utf8'));
@@ -48,14 +56,24 @@ env.OPENAI_API_KEY = 'local-test-key';
 const fixtureFiles = { 'index.html': '<main><h1>示例</h1></main>', 'style.css': 'h1 { color: green; }', 'app.js': 'document.title = "示例";' };
 const nativeFetch = globalThis.fetch;
 let calls = 0;
+const missingCss = 'h1 { background: url("./missing.png"); }';
+const invalidHtml = '<img src="./missing-again.png">';
 globalThis.fetch = async (url, options) => {
   assert.equal(url, 'https://api.openai.com/v1/chat/completions');
   const input = JSON.parse(options.body);
   assert.equal(input.max_completion_tokens, 1800);
-  const toolCount = input.messages.filter((message) => message.role === 'tool').length;
-  const name = Object.keys(fixtureFiles)[toolCount];
-  const action = name ? { name: 'write_file', arguments: JSON.stringify({ name, content: fixtureFiles[name] }) }
-    : { name: 'check_project', arguments: '{}' };
+  const results = input.messages.filter((message) => message.role === 'tool');
+  const name = Object.keys(fixtureFiles)[results.length];
+  let action = { name: 'check_project', arguments: '{}' };
+  const write = (name, content) => ({ name: 'write_file', arguments: JSON.stringify({ name, content }) });
+  if (input.messages[1].content.includes('不可恢复')) {
+    if (results.length % 2 === 0) action = write('index.html', invalidHtml);
+  } else if (name) {
+    action = write(name, name === 'style.css' ? missingCss : fixtureFiles[name]);
+  } else if (results.length === 4) {
+    assert.match(JSON.parse(results.at(-1).content).error, /未提供的本地文件.*missing\.png/);
+    action = write('style.css', fixtureFiles['style.css']);
+  }
   calls += 1;
   return Response.json({ choices: [{ message: { tool_calls: [{ id: 'test_' + calls, type: 'function', function: action }] } }],
     usage: { prompt_tokens: 120, completion_tokens: 50 } });
@@ -67,18 +85,23 @@ try {
   assert.equal(concurrent.status, 409);
   const events = (await response.text()).trim().split('\n').map(JSON.parse);
   assert.equal(events.at(-1).type, 'result');
-  assert.equal(calls, 4);
+  assert.match(events.find((event) => event.error).error, /missing\.png/);
+  assert.equal(calls, 6);
   const reopened = await (await request('/api/projects/' + project.id, { cookie })).json();
   assert.deepEqual(reopened.files, fixtureFiles);
   assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM project_versions').get().count, 1);
-  assert.equal(sqlite.prepare('SELECT SUM(micros) AS total FROM model_attempts').get().total, 1260);
+  assert.equal(sqlite.prepare('SELECT SUM(micros) AS total FROM model_attempts').get().total, 1890);
+  const failed = await request('/api/generate', { method: 'POST', cookie, payload: { ...payload, prompt: '不可恢复' } });
+  assert.match(await failed.text(), /本轮构建未能完成/);
+  assert.deepEqual((await (await request('/api/projects/' + project.id, { cookie })).json()).files, fixtureFiles);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM project_versions').get().count, 1);
   sqlite.prepare('INSERT INTO model_attempts (id, owner, micros) VALUES (?, ?, ?)').run('reserved_budget', 'other', 1_000_000);
   const capped = await request('/api/generate', { method: 'POST', cookie, payload });
   assert.match(await capped.text(), /生成额度已用完/);
-  assert.equal(calls, 4);
+  assert.equal(calls, 10);
   assert.equal((await request('/api/projects/' + example.id, { cookie })).status, 200);
 } finally {
   globalThis.fetch = nativeFetch;
   sqlite.close();
 }
-console.log('Verified Worker assets, anonymous session isolation, durable version commits, build locking and shared spend guard. No paid calls.');
+console.log('Verified references, tool feedback and single repair, preservation after failure, anonymous sessions, version commits, build locking and spend guard. No paid calls.');
