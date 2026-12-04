@@ -56,7 +56,8 @@ assert.equal(home.status, 200);
 const markup = await home.text();
 assert.match(markup, /Atoms Demo/);
 assert.match(markup, /打开计算器示例/);
-assert.match(markup, />生成网页<\/button>/);
+assert.match(markup, />发送<\/button>/);
+assert.match(markup, /id="file-mentions"/);
 assert.match(markup, /撤销删除/);
 assert.match(markup, /恢复此版本/);
 assert.equal((await (await request('/api/status')).json()).configured, false);
@@ -95,11 +96,11 @@ let imageDownloads = 0;
 let blocked;
 const encoder = new TextEncoder();
 function eventChunk(value) { return encoder.encode('data: ' + JSON.stringify(value) + '\n\n'); }
-function complete(delta, reason) {
+function complete(delta, reason, usage = { prompt_tokens: 120, completion_tokens: 50 }) {
   return new Response(new ReadableStream({ start(controller) {
     for (const item of delta) controller.enqueue(eventChunk({ choices: [{ delta: item, finish_reason: null }] }));
     controller.enqueue(eventChunk({ choices: [{ delta: {}, finish_reason: reason }] }));
-    controller.enqueue(eventChunk({ choices: [], usage: { prompt_tokens: 120, completion_tokens: 50 } }));
+    controller.enqueue(eventChunk({ choices: [], usage }));
     controller.enqueue(encoder.encode('data: [DONE]\n\n'));
     controller.close();
   } }), { headers: { 'Content-Type': 'text/event-stream' } });
@@ -127,9 +128,41 @@ globalThis.fetch = async (url, options) => {
   const input = JSON.parse(options.body);
   assert.equal(input.stream_options.include_usage, true);
   assert.ok(input.max_completion_tokens > 5500 && input.max_completion_tokens < 112_000);
-  const results = input.messages.filter((message) => message.role === 'tool');
+  const results = input.messages.filter((message) => message.role === 'tool' && !message.tool_call_id.startsWith('mode_'));
   const step = results.length;
-  const prompt = input.messages[1].content;
+  const prompt = input.messages.findLast((message) => message.role === 'user' && message.content.startsWith('当前文件：')).content;
+  const toolNames = input.tools.map(({ function: tool }) => tool.name);
+  const canWrite = toolNames.includes('write_file');
+  const routeEdit = () => complete([{ tool_calls: [{ index: 0, id: 'mode_edit', type: 'function',
+    function: { name: 'begin_edit', arguments: '{}' } }] }], 'tool_calls', { prompt_tokens: 0, completion_tokens: 0 });
+  const reply = (content) => complete([{ content }], 'stop');
+
+  if (prompt.includes('问候聊天测试')) {
+    assert.deepEqual(toolNames, ['begin_edit', 'list_files', 'read_file']);
+    assert.ok(!input.messages.some(({ content }) => content?.includes('的源码数据：')));
+    return reply('你好，今天也可以聊聊编程。');
+  }
+  if (prompt.includes('当前标题问答测试')) {
+    assert.equal(canWrite, false);
+    assert.ok(input.messages.some(({ role, content }) => role === 'assistant' && content.includes('今天也可以聊聊编程')));
+    assert.ok(input.messages.some(({ content }) => content?.startsWith('本轮 @ 指定的 index.html 源码数据：') && content.includes('<h1>报价计算器</h1>')));
+    assert.ok(!input.messages.some(({ content }) => /@ 指定的 (?:style\.css|app\.js) 源码数据：/.test(content ?? '')));
+    return reply('当前页面标题是报价计算器。');
+  }
+  if (prompt.includes('查阅源码测试')) {
+    assert.equal(canWrite, false);
+    if (step === 0) return complete([{ tool_calls: [{ index: 0, id: 'chat_read', type: 'function',
+      function: { name: 'read_file', arguments: '{"name":"app.js"}' } }] }], 'tool_calls');
+    assert.ok(results.at(-1).content.includes('app.js 的源码数据：'));
+    return reply('计算逻辑写在 app.js 中。');
+  }
+  if (prompt.includes('禁用写入测试')) {
+    assert.equal(canWrite, false);
+    if (step === 0) return complete([{ tool_calls: [{ index: 0, id: 'unauthorized_write', type: 'function',
+      function: { name: 'write_file', arguments: '{"name":"app.js","content":"const unexpected = true;"}' } }] }], 'tool_calls');
+    assert.match(JSON.parse(results.at(-1).content).error, /只读工具/);
+    return reply('我只分析该项目。');
+  }
   if (prompt.includes('预算探测') || (prompt.includes('测试长输入和多轮') && step === 30)) {
     calls += 1;
     return complete([{ content: '已读取。' }], 'stop');
@@ -145,13 +178,17 @@ globalThis.fetch = async (url, options) => {
       blocked.started();
     } }), { headers: { 'Content-Type': 'text/event-stream' } });
   }
+  if (!canWrite && !prompt.includes('测试长输入和多轮')) return routeEdit();
   const name = Object.keys(fixtureFiles)[results.length];
   let action = { name: 'check_project', arguments: '{}' };
   let finishReason = 'tool_calls';
   const read = (name) => ({ name: 'read_file', arguments: JSON.stringify({ name }) });
   const write = (name, content) => ({ name: 'write_file', arguments: JSON.stringify({ name, content }) });
   const edit = (name, mode, earlier, content) => ({ name: 'edit_file', arguments: JSON.stringify({ name, mode, earlier, content }) });
-  if (prompt.includes('测试长输入和多轮')) {
+  if (prompt.includes('明确修改测试')) {
+    assert.ok(input.messages.some(({ content }) => content?.startsWith('本轮 @ 指定的 index.html 源码数据：')) || step > 0);
+    if (step === 0) action = edit('index.html', 'replace', '<h1>报价计算器</h1>', '<h1>项目报价工具</h1>');
+  } else if (prompt.includes('测试长输入和多轮')) {
     assert.ok(prompt.length > 100_000);
     action = { name: 'list_files', arguments: '{}' };
   } else if (prompt.includes('测试缺少交互脚本')) {
@@ -401,8 +438,39 @@ try {
   const startedBefore = calls;
   assert.equal((await request('/api/generate', { method: 'POST', cookie, payload: early })).status, 409);
   assert.equal(calls, startedBefore);
+
+  const talk = await (await request('/api/projects?example=quote', { method: 'POST', cookie })).json();
+  const talkRoute = '/api/projects/' + talk.id;
+  const converse = async (prompt) => eventList(await request('/api/generate', { method: 'POST', cookie,
+    payload: { ...payload, projectId: talk.id, prompt } }));
+  const greeting = await converse('问候聊天测试：你好。');
+  assert.equal(greeting.at(-1).mode, 'chat');
+  assert.equal(greeting.at(-1).summary, '你好，今天也可以聊聊编程。');
+  const qa = await converse('当前标题问答测试：@index.html 和 qa@app.js 只用看所选的标题，别改代码。');
+  assert.equal(qa.at(-1).mode, 'chat');
+  assert.match(qa.at(-1).summary, /报价计算器/);
+  const inspection = await converse('查阅源码测试：这个程序在哪里计算？');
+  assert.equal(inspection.at(-1).mode, 'chat');
+  assert.ok(inspection.some(({ name, file }) => name === 'read_file' && file === 'app.js'));
+  const guarded = await converse('禁用写入测试：先解释，别改代码。');
+  assert.equal(guarded.at(-1).mode, 'chat');
+  assert.match(guarded.find(({ error }) => error).error, /只读工具/);
+  const talked = await (await request(talkRoute, { cookie })).json();
+  assert.deepEqual(talked.files, talk.files);
+  assert.equal(talked.turns.length, 4);
+  assert.ok(talked.turns.every(({ mode }) => mode === 'chat'));
+  assert.deepEqual(await (await request(talkRoute + '/versions', { cookie })).json(), [{ revision: 0, current: true }]);
+  const changes = await converse('明确修改测试：请实际修改 @index.html，把主标题改成项目报价工具。');
+  assert.ok(changes.some(({ type, mode }) => type === 'mode' && mode === 'edit'));
+  const chatCandidate = changes.at(-1);
+  assert.equal(chatCandidate.type, 'candidate');
+  assert.deepEqual(chatCandidate.changed, ['index.html']);
+  assert.equal(chatCandidate.files['index.html'], talk.files['index.html'].replace('报价计算器', '项目报价工具'));
+  assert.deepEqual((await (await request(talkRoute, { cookie })).json()).files, talk.files);
+  assert.equal((await (await request(talkRoute + '/preview-result', { method: 'POST', cookie,
+    payload: { buildId: chatCandidate.buildId, accepted: true } })).json()).accepted, true);
 } finally {
   globalThis.fetch = nativeFetch;
   sqlite.close();
 }
-console.log('Verified 30 model rounds, long prompts and files, per-project $0.50 accounting, and stopping an active or not-yet-started build. No paid calls.');
+console.log('Verified read-only chat, conversation context, selective file mentions, authorized edits, budget and cancellation. No paid calls.');

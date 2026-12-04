@@ -95,9 +95,9 @@ function streamBuild(env, ctx, owner, prompt, project, requestSignal) {
       ctx.waitUntil((async () => {
         try {
           const result = await runAgent({ env, owner, projectId: project.id, requestId: project.requestId,
-            prompt, currentFiles: project.files, signal: build.signal, emit });
+            prompt, currentFiles: project.files, turns: project.turns, signal: build.signal, emit });
           build.signal.throwIfAborted();
-          const turn = { prompt, events, summary: result.summary, changed: result.changed };
+          const turn = { prompt, events, mode: result.mode, summary: result.summary, changed: result.changed };
           if (result.changed.length) {
             turn.changes = describeChanges(project.files, result.files, result.changed);
             const preview = await withImages(env.DB, project.id, result);

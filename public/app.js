@@ -1,5 +1,5 @@
 const elements = Object.fromEntries([
-  'timeline', 'intro', 'model-status', 'compose', 'prompt', 'submit', 'new-project',
+  'timeline', 'intro', 'model-status', 'compose', 'prompt', 'file-mentions', 'submit', 'new-project',
   'show-preview', 'show-code', 'preview', 'preview-empty', 'preview-error', 'editor',
   'file-list', 'file-source', 'build-status', 'fit-preview', 'project-list', 'open-example',
   'delete-project', 'delete-dialog', 'delete-description', 'project-feedback', 'project-feedback-text', 'undo-delete',
@@ -8,7 +8,7 @@ const elements = Object.fromEntries([
 
 const fileNames = ['index.html', 'style.css', 'app.js'];
 const toolLabels = { list_files: '列出文件', read_file: '读取文件', write_file: '写入文件', edit_file: '局部编辑', check_project: '检查项目',
-  find_images: '搜索图片', import_images: '导入图片' };
+  find_images: '搜索图片', import_images: '导入图片', chat_reply: '对话回复' };
 let files = {};
 let activeFile = fileNames[0];
 let frame;
@@ -28,6 +28,62 @@ let budgetRequest = 0;
 let versionRequest = 0;
 let versionChoices = [];
 let loadedVersion = null;
+let mentionMenu = null;
+
+function closeFileMentions() {
+  mentionMenu = null;
+  elements['file-mentions'].hidden = true;
+  elements.prompt.removeAttribute('aria-activedescendant');
+}
+
+function focusFileMention(index) {
+  mentionMenu.index = index;
+  const rows = elements['file-mentions'].querySelectorAll('[role="option"]');
+  rows.forEach((row, position) => row.setAttribute('aria-selected', String(position === index)));
+  elements.prompt.setAttribute('aria-activedescendant', rows[index].id);
+}
+
+function insertFileMention(index) {
+  const { start, end, options } = mentionMenu;
+  const separator = /^\s/.test(elements.prompt.value.slice(end)) ? '' : ' ';
+  elements.prompt.setRangeText('@' + options[index] + separator, start, end, 'end');
+  closeFileMentions();
+  elements.prompt.focus();
+}
+
+function updateFileMentions() {
+  const field = elements.prompt;
+  const caret = field.selectionStart;
+  const text = field.value.slice(0, caret).match(/(?:^|[^\w.@＠+-])([@＠][\w.-]*)$/)?.[1];
+  if (building || !text || field.selectionEnd !== caret) return closeFileMentions();
+  const query = text.slice(1).toLowerCase();
+  const choices = fileNames.filter((name) => Object.hasOwn(files, name));
+  const options = choices.filter((name) => name.startsWith(query));
+  const end = caret + field.value.slice(caret).match(/^[\w.-]*/)[0].length;
+  mentionMenu = { start: caret - text.length, end, options, index: 0 };
+  const menu = elements['file-mentions'];
+  menu.replaceChildren();
+  menu.hidden = false;
+  if (!options.length) {
+    const hint = document.createElement('li');
+    hint.setAttribute('role', 'presentation');
+    hint.className = 'muted';
+    hint.textContent = choices.length ? '没有匹配的文件' : '项目还没有文件';
+    menu.append(hint);
+    field.removeAttribute('aria-activedescendant');
+    return;
+  }
+  for (const [index, name] of options.entries()) {
+    const row = document.createElement('li');
+    row.id = 'file-mention-' + index;
+    row.setAttribute('role', 'option');
+    row.textContent = name;
+    row.addEventListener('pointerdown', (event) => event.preventDefault());
+    row.addEventListener('click', () => { if (mentionMenu) insertFileMention(index); });
+    menu.append(row);
+  }
+  focusFileMention(0);
+}
 
 function addMessage(text, kind = '') {
   elements.intro.hidden = true;
@@ -359,6 +415,10 @@ async function applyCandidate(event, build) {
 
 async function reportEvent(event, build) {
   build.controller.signal.throwIfAborted();
+  if (event.type === 'mode' && event.mode === 'edit') {
+    elements['build-status'].textContent = frame ? '正在修改网页…' : '正在生成网页…';
+    return false;
+  }
   if (event.type === 'tool') {
     addToolEvent(event);
     return false;
@@ -401,7 +461,7 @@ function updateSubmitAction() {
   const button = elements.submit;
   const stopping = activeBuild?.controller.signal.aborted;
   button.type = activeBuild ? 'button' : 'submit';
-  button.textContent = activeBuild ? (stopping ? '正在停止…' : '停止生成') : frame ? '继续修改' : '生成网页';
+  button.textContent = activeBuild ? (stopping ? '正在停止…' : '停止生成') : '发送';
   button.classList.toggle('stop-action', Boolean(activeBuild));
   button.disabled = activeBuild ? stopping : building || !modelConfigured;
 }
@@ -409,7 +469,8 @@ function updateSubmitAction() {
 function setBusy(busy) {
   building = busy;
   updateSubmitAction();
-  elements.prompt.placeholder = frame ? '例如，加一个按人数分摊的选项…' : '例如，做一个能按人数分摊的费用计算器…';
+  if (busy) closeFileMentions();
+  elements.prompt.placeholder = frame ? '提问或描述修改，输入 @ 可选择项目文件…' : '问个问题，或描述你想做的网页…';
   elements['new-project'].disabled = busy;
   elements['open-example'].disabled = busy;
   elements['project-list'].disabled = busy || !elements['project-list'].options.length;
@@ -641,7 +702,7 @@ elements.compose.addEventListener('submit', async (event) => {
     build.projectId = activeProjectId;
     elements.prompt.value = '';
     trace = undefined;
-    elements['build-status'].textContent = frame ? '正在修改网页…' : '正在生成网页…';
+    elements['build-status'].textContent = '正在回复…';
     addMessage(prompt, 'user');
     const response = await fetch('/api/generate', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, signal,
@@ -687,14 +748,40 @@ elements.submit.addEventListener('click', () => {
 });
 
 elements.prompt.addEventListener('keydown', (event) => {
+  if (event.isComposing) return;
+  if (mentionMenu && event.key === 'Escape') {
+    event.preventDefault();
+    closeFileMentions();
+    return;
+  }
+  if (mentionMenu?.options.length && !event.ctrlKey && !event.metaKey) {
+    const { index, options } = mentionMenu;
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      focusFileMention((index + (event.key === 'ArrowDown' ? 1 : -1) + options.length) % options.length);
+      return;
+    }
+    if (event.key === 'Enter' && !event.shiftKey) {
+      event.preventDefault();
+      insertFileMention(index);
+      return;
+    }
+  }
   if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.isComposing) {
     event.preventDefault();
     elements.compose.requestSubmit();
   }
 });
+elements.prompt.addEventListener('input', updateFileMentions);
+elements.prompt.addEventListener('click', updateFileMentions);
+elements.prompt.addEventListener('blur', closeFileMentions);
+elements.prompt.addEventListener('keyup', (event) => {
+  if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) updateFileMentions();
+});
 elements.intro.querySelectorAll('[data-prompt]').forEach((button) => {
   button.addEventListener('click', () => {
     elements.prompt.value = button.dataset.prompt;
+    closeFileMentions();
     elements.prompt.focus();
   });
 });
@@ -732,7 +819,7 @@ void initializeProjects();
 fetch('/api/status').then((response) => response.json()).then(({ configured }) => {
   modelConfigured = configured;
   updateSubmitAction();
-  elements['model-status'].textContent = configured ? '' : '在线生成暂不可用';
+  elements['model-status'].textContent = configured ? '' : '在线服务暂不可用';
 }).catch(() => {
   elements['model-status'].textContent = '服务未连接';
 });
