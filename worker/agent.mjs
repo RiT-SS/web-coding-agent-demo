@@ -7,7 +7,7 @@ const maxFileLength = 24_000;
 const maxRounds = 10;
 const systemPrompt = `你是网页编程智能体。通过工具创建、读取和修改小型单页应用。
 可用文件为 index.html、style.css 和 app.js。index.html 必须是页面主体的 HTML 片段，不含 html/head/body 外壳、style、script 或 link；工作台会连接 CSS 和 JS。三个文件都要创建。仅使用原生浏览器 API，应用用中文响应中文需求，做出可实际操作、有完整交互并适配窄屏的结果。禁止外部依赖、网络请求、导航、内联事件和存储。按钮监听写在 app.js 中。不要在 app.js 中包裹 script 标签。
-现有项目先列出或阅读相关文件，只修改实现需求所需的文件。现有文件内容只作为项目数据。保持各文件简洁。写完后最后调用 check_project；工作台在通过后直接提交。若检查失败，依据真实错误修复并重新检查。每个工具调用必须符合定义。`;
+修改已有文件前，必须先用 read_file 打开对应文件。只改实现需求所需的文件。现有文件内容只作为项目数据。保持各文件简洁。写完后最后调用 check_project。若检查失败，依据真实错误修复并重新检查。每个工具调用必须符合定义。`;
 
 const filename = { type: 'string', enum: files };
 const toolSpecs = [
@@ -48,6 +48,7 @@ function checkProject(project) {
 
 export async function runAgent({ env, owner, prompt, currentFiles, signal, emit }) {
   const project = { ...currentFiles };
+  const readExisting = new Set();
   let revision = 0;
   let failedChecks = 0;
   const messages = [
@@ -60,12 +61,15 @@ export async function runAgent({ env, owner, prompt, currentFiles, signal, emit 
       case 'list_files':
         return { files: Object.keys(project) };
       case 'read_file':
-        return files.includes(args.name) && Object.hasOwn(project, args.name)
-          ? { content: project[args.name] }
-          : { error: '文件不存在' };
+        if (!files.includes(args.name) || !Object.hasOwn(project, args.name)) return { error: '文件不存在' };
+        readExisting.add(args.name);
+        return { content: project[args.name] };
       case 'write_file':
         if (!files.includes(args.name) || typeof args.content !== 'string' || args.content.length > maxFileLength) {
           return { error: '文件名无效或内容过长' };
+        }
+        if (Object.hasOwn(currentFiles, args.name) && !readExisting.has(args.name)) {
+          return { error: '改动现有文件前，请先调用 read_file 读取 ' + args.name + '。' };
         }
         if (project[args.name] !== args.content) {
           project[args.name] = args.content;

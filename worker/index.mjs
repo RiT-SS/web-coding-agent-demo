@@ -1,7 +1,11 @@
 import { assets } from 'site:assets';
 import example from './example.json';
 import { runAgent } from './agent.mjs';
-import { claimProject, createProject, deleteProject, getProject, HttpError, listProjects, recordTurn, restoreProject } from './store.mjs';
+import { describeChanges } from './changes.mjs';
+import {
+  claimProject, confirmPreview, createProject, deleteProject, getProject, HttpError, listProjects,
+  recordTurn, restoreProject, stagePreview,
+} from './store.mjs';
 
 const maxPromptLength = 2500;
 const maxRequestBytes = 12_000;
@@ -17,7 +21,7 @@ function readOwner(request) {
   return idPattern.test(value ?? '') ? value : null;
 }
 
-async function readPrompt(request) {
+async function readJson(request) {
   if (request.headers.get('content-type')?.split(';')[0] !== 'application/json') {
     throw new HttpError(415, '需要 JSON 请求。');
   }
@@ -29,15 +33,21 @@ async function readPrompt(request) {
     if (bytes > maxRequestBytes) throw new HttpError(413, '请求内容过长。');
     text += decoder.decode(chunk, { stream: true });
   }
-  let data;
   try {
-    data = JSON.parse(text + decoder.decode());
+    return JSON.parse(text + decoder.decode());
   } catch {
     throw new HttpError(400, '请求内容无法读取。');
   }
+}
+
+async function readPrompt(request) {
+  const data = await readJson(request);
   const prompt = typeof data?.prompt === 'string' ? data.prompt.trim() : '';
   if (!prompt || prompt.length > maxPromptLength || !idPattern.test(data?.projectId ?? '')) {
     throw new HttpError(400, '请选择项目并提供 1–2500 字的需求。');
+  }
+  if (data.previewConfirmation !== true) {
+    throw new HttpError(409, '工作台已更新，请刷新页面后继续修改。');
   }
   return { prompt, projectId: data.projectId };
 }
@@ -54,7 +64,14 @@ function streamBuild(env, ctx, owner, prompt, project) {
         try {
           const result = await runAgent({ env, owner, prompt, currentFiles: project.files,
             signal: AbortSignal.timeout(112_000), emit });
-          const saved = await recordTurn(env.DB, owner, project, { prompt, events, summary: result.summary, changed: result.changed }, result);
+          const turn = { prompt, events, summary: result.summary, changed: result.changed };
+          if (result.changed.length) {
+            turn.changes = describeChanges(project.files, result.files, result.changed);
+            await stagePreview(env.DB, owner, project, turn, result);
+            emit({ type: 'candidate', buildId: project.requestId, changes: turn.changes, ...result });
+            return;
+          }
+          const saved = await recordTurn(env.DB, owner, project, turn, result);
           emit({ type: 'result', ...result, ...saved });
         } catch (error) {
           const message = error.name === 'TimeoutError' ? '本轮构建超时。' :
@@ -78,7 +95,8 @@ async function routes(request, env, ctx, url, owner) {
   const path = url.pathname;
   if (method === 'GET' && assets[path]) {
     const asset = assets[path];
-    return new Response(asset.content, { headers: { 'Content-Type': asset.type, 'X-Content-Type-Options': 'nosniff' } });
+    return new Response(asset.content, { headers: { 'Content-Type': asset.type,
+      'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-cache' } });
   }
   if (method === 'GET' && path === '/api/status') return json({ configured: Boolean(env.OPENAI_API_KEY) });
   if (!path.startsWith('/api/')) return json({ error: '页面不存在。' }, 404);
@@ -92,15 +110,22 @@ async function routes(request, env, ctx, url, owner) {
     if (method === 'POST') return json(await createProject(env.DB, owner,
       url.searchParams.get('example') === 'quote' ? example : null), 201);
   }
-  const match = /^\/api\/projects\/([^/]+)(\/restore)?$/.exec(path);
+  const match = /^\/api\/projects\/([^/]+)(?:\/(restore|preview-result))?$/.exec(path);
   if (match && idPattern.test(match[1])) {
-    const [, id, restore] = match;
-    if (!restore && method === 'GET') return json(await getProject(env.DB, owner, id));
-    if (!restore && method === 'DELETE') {
+    const [, id, action] = match;
+    if (!action && method === 'GET') return json(await getProject(env.DB, owner, id));
+    if (!action && method === 'DELETE') {
       await deleteProject(env.DB, owner, id);
       return json({ deleted: true });
     }
-    if (restore && method === 'POST') return json(await restoreProject(env.DB, owner, id));
+    if (action === 'restore' && method === 'POST') return json(await restoreProject(env.DB, owner, id));
+    if (action === 'preview-result' && method === 'POST') {
+      const data = await readJson(request);
+      if (!idPattern.test(data?.buildId ?? '') || typeof data?.accepted !== 'boolean') {
+        throw new HttpError(400, '预览确认无效。');
+      }
+      return json(await confirmPreview(env.DB, owner, id, data.buildId, data.accepted, data.reason));
+    }
   }
   if (method === 'POST' && path === '/api/generate') {
     if (!env.OPENAI_API_KEY) throw new HttpError(503, '在线生成暂不可用，可以先打开预置示例。');

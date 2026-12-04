@@ -50,6 +50,7 @@ textarea { width: 100%; resize: vertical; min-height: 72px; max-height: 200px; b
 .views button[aria-pressed="true"] { background: #e7f2ec; color: var(--accent); font-weight: 700; }
 .preview { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; background: #f9fbfa; }
 .preview iframe { border: 0; width: 100%; min-height: 0; flex: 1; background: white; }
+.preview .preview-candidate { position: absolute; inset: 0; height: 100%; visibility: hidden; pointer-events: none; }
 .empty { margin: auto; text-align: center; line-height: 1.7; padding: 24px; }
 .empty p { font-weight: 700; margin-top: 10px; }
 .window-icon { display: inline-block; width: 54px; height: 39px; border: 2px solid #97b9aa; border-radius: 7px; padding-top: 9px; vertical-align: middle; }
@@ -64,6 +65,13 @@ pre { margin: 0; padding: 16px; overflow: auto; color: #1e3c31; font: 13px/1.65 
 .build-trace { margin: 0 0 9px; padding: 8px 11px; border: 1px solid #d7e0e6; border-radius: 7px; background: #f7f9fb; color: #42576c; font-size: 14px; }
 .build-trace summary { cursor: pointer; }
 .build-trace ul { margin: 7px 0 0; padding-left: 19px; line-height: 1.6; overflow-wrap: anywhere; }
+.change-details { margin: 0 0 9px; padding: 9px 11px; border: 1px solid #c3ded2; border-radius: 7px; }
+.change-details summary { cursor: pointer; font-size: 14px; font-weight: 650; color: var(--accent); }
+.change-details h3 { margin: 10px 0 5px; font: 13px ui-monospace, monospace; overflow-wrap: anywhere; }
+.change-pair { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 5px; }
+.change-pair div { min-width: 0; padding: 6px; background: #f2f7f4; border-radius: 5px; }
+.change-pair p { color: var(--muted); font-size: 13px; }
+.change-pair pre { padding: 4px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .message.error, .runtime-error { border-color: #b44d3d; background: #fff1ee; color: #812f24; }
 .runtime-error { padding: 10px 16px; font-size: 14px; overflow-wrap: anywhere; }
 .visually-hidden { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }

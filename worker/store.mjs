@@ -9,6 +9,7 @@ const projectFields = 'id, title, files, turns, revision';
 const maxProjects = 10;
 const maxSavedTurns = 20;
 const leaseMs = 180_000;
+const previewLeaseMs = 60_000;
 
 function decode(row) {
   return row && { ...row, files: JSON.parse(row.files), turns: JSON.parse(row.turns) };
@@ -44,7 +45,7 @@ export async function createProject(db, owner, example) {
 export async function deleteProject(db, owner, id) {
   const now = Date.now();
   const deleted = await db.prepare(`
-    UPDATE projects SET deleted_at = coalesce(deleted_at, ?), lock_id = NULL, lock_until = 0
+    UPDATE projects SET deleted_at = coalesce(deleted_at, ?), lock_id = NULL, lock_until = 0, pending_preview = NULL
     WHERE id = ? AND owner = ? AND lock_until <= ?
     RETURNING id
   `).bind(now, id, owner, now).first();
@@ -71,7 +72,7 @@ export async function claimProject(db, owner, id) {
   const requestId = crypto.randomUUID();
   const now = Date.now();
   const row = await db.prepare(`
-    UPDATE projects SET lock_id = ?, lock_until = ?
+    UPDATE projects SET lock_id = ?, lock_until = ?, pending_preview = NULL
     WHERE id = ? AND owner = ? AND deleted_at IS NULL AND lock_until <= ?
     RETURNING ${projectFields}
   `).bind(requestId, now + leaseMs, id, owner, now).first();
@@ -85,11 +86,46 @@ export async function recordTurn(db, owner, project, turn, result) {
   const turns = [...project.turns, turn].slice(-maxSavedTurns);
   const saved = await db.prepare(`
     UPDATE projects SET title = ?, files = ?, turns = ?, revision = revision + 1,
-      updated_at = ?, lock_id = NULL, lock_until = 0
+      updated_at = ?, lock_id = NULL, lock_until = 0, pending_preview = NULL
     WHERE id = ? AND owner = ? AND deleted_at IS NULL AND lock_id = ? AND revision = ?
     RETURNING title, revision
   `).bind(title, JSON.stringify(result?.files ?? project.files), JSON.stringify(turns), Date.now(),
     project.id, owner, project.requestId, project.revision).first();
   if (!saved) throw new HttpError(409, '项目已被更新，请重新打开后重试。');
   return saved;
+}
+
+export async function stagePreview(db, owner, project, turn, result) {
+  const staged = await db.prepare(`
+    UPDATE projects SET pending_preview = ?, lock_until = ?
+    WHERE id = ? AND owner = ? AND deleted_at IS NULL AND lock_id = ? AND revision = ?
+    RETURNING id
+  `).bind(JSON.stringify({ turn, result }), Date.now() + previewLeaseMs,
+    project.id, owner, project.requestId, project.revision).first();
+  if (!staged) throw new HttpError(409, '项目已被更新，请重新打开后重试。');
+}
+
+export async function confirmPreview(db, owner, id, buildId, accepted, reason) {
+  const row = await db.prepare(`
+    SELECT ${projectFields}, lock_id AS requestId, lock_until, pending_preview
+    FROM projects WHERE id = ? AND owner = ? AND deleted_at IS NULL
+  `).bind(id, owner).first();
+  if (!row) throw new HttpError(404, '找不到这个项目。');
+  const project = decode(row);
+  const prior = project.turns.at(-1);
+  if (prior?.previewId === buildId) {
+    return { accepted: !prior.error, error: prior.error, title: project.title, revision: project.revision };
+  }
+  if (project.requestId !== buildId || !row.pending_preview || row.lock_until < Date.now()) {
+    throw new HttpError(409, '此次预览已过期，请重新打开项目后重试。');
+  }
+  const { turn, result } = JSON.parse(row.pending_preview);
+  const error = accepted ? undefined : reason === 'runtime_error'
+    ? '新版预览启动时报错，当前版本已保留。'
+    : '新版预览没有成功启动，当前版本已保留。';
+  const finalTurn = accepted
+    ? { ...turn, previewId: buildId }
+    : { prompt: turn.prompt, events: turn.events, error, previewId: buildId };
+  const saved = await recordTurn(db, owner, project, finalTurn, accepted ? result : undefined);
+  return { accepted, error, ...saved };
 }

@@ -11,6 +11,7 @@ let files = {};
 let activeFile = fileNames[0];
 let frame;
 let previewToken;
+let pendingPreview;
 let building = false;
 let lastPreviewFailed = false;
 let activeProjectId = null;
@@ -51,18 +52,10 @@ function renderCode() {
   elements['file-source'].textContent = files[activeFile] ?? '生成网页后可查看源码。';
 }
 
-function renderPreview() {
-  frame?.remove();
-  frame = undefined;
-  lastPreviewFailed = false;
-  const empty = !Object.hasOwn(files, 'index.html');
-  elements['preview-empty'].hidden = !empty;
-  elements['preview-error'].hidden = true;
-  elements['preview-error'].textContent = '';
-  if (empty) return;
-  previewToken = crypto.randomUUID();
+function makePreview(projectFiles) {
+  const token = crypto.randomUUID();
   const nonce = crypto.randomUUID();
-  const payload = JSON.stringify({ files, token: previewToken }).replaceAll('<', '\\u003c');
+  const payload = JSON.stringify({ files: projectFiles, token }).replaceAll('<', '\\u003c');
   const bootstrap = [
     'const project = ' + payload + ';',
     'const report = (kind, message) => parent.postMessage({preview: project.token, kind, message}, "*");',
@@ -79,19 +72,63 @@ function renderPreview() {
     'report("ready", "");',
   ].join('\n');
   const policy = "default-src 'none'; script-src 'nonce-" + nonce + "'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'";
-  frame = document.createElement('iframe');
-  frame.title = '生成应用预览';
-  frame.setAttribute('sandbox', 'allow-scripts');
-  frame.referrerPolicy = 'no-referrer';
-  frame.srcdoc = '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">' +
+  const element = document.createElement('iframe');
+  element.title = '生成应用预览';
+  element.setAttribute('sandbox', 'allow-scripts');
+  element.referrerPolicy = 'no-referrer';
+  element.srcdoc = '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">' +
     '<meta name="viewport" content="width=device-width,initial-scale=1">' +
     '<meta http-equiv="Content-Security-Policy" content="' + policy + '"></head><body>' +
     '<script nonce="' + nonce + '">' + bootstrap + '</script></body></html>';
-  elements.preview.append(frame);
+  return { element, token };
+}
+
+function showPreview(next) {
+  frame?.remove();
+  frame = next?.element;
+  previewToken = next?.token;
+  lastPreviewFailed = false;
+  elements['preview-empty'].hidden = Boolean(frame);
+  elements['preview-error'].hidden = true;
+  elements['preview-error'].textContent = '';
+  if (frame) {
+    frame.classList.remove('preview-candidate');
+    frame.removeAttribute('aria-hidden');
+    if (!frame.isConnected) elements.preview.append(frame);
+  }
+}
+
+function waitForPreview(next) {
+  next.element.classList.add('preview-candidate');
+  next.element.setAttribute('aria-hidden', 'true');
+  return new Promise((resolve) => {
+    let grace;
+    let settled = false;
+    const finish = (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(deadline);
+      clearTimeout(grace);
+      resolve(error);
+    };
+    const deadline = setTimeout(() => finish('timeout'), 8000);
+    pendingPreview = {
+      ...next,
+      finish,
+      ready() { if (!settled) grace ??= setTimeout(() => finish(null), 350); },
+    };
+    elements.preview.append(next.element);
+  });
 }
 
 window.addEventListener('message', (event) => {
-  if (!frame || event.source !== frame.contentWindow || event.origin !== 'null' || event.data?.preview !== previewToken) return;
+  if (event.origin !== 'null') return;
+  if (pendingPreview && event.source === pendingPreview.element.contentWindow && event.data?.preview === pendingPreview.token) {
+    if (event.data.kind === 'error') pendingPreview.finish('runtime_error');
+    if (event.data.kind === 'ready') pendingPreview.ready();
+    return;
+  }
+  if (!frame || event.source !== frame.contentWindow || event.data?.preview !== previewToken) return;
   if (event.data.kind === 'error') {
     lastPreviewFailed = true;
     elements['preview-error'].textContent = '预览运行错误 · ' + String(event.data.message).slice(0, 260);
@@ -123,31 +160,77 @@ function addToolEvent(event) {
   addTraceLine((toolLabels[event.name] || '调用工具') + detail + outcome);
 }
 
-function addOutcome(summary, changed, hadPreview) {
+function addChanges(changes) {
+  if (!changes?.length) return;
+  const details = document.createElement('details');
+  details.className = 'change-details';
+  const label = document.createElement('summary');
+  label.textContent = '查看本轮改动';
+  details.append(label);
+  for (const change of changes) {
+    const heading = document.createElement('h3');
+    heading.textContent = change.name + ' · 第 ' + change.line + ' 行起';
+    const pair = document.createElement('div');
+    pair.className = 'change-pair';
+    for (const [title, content] of [['修改前', change.before], ['修改后', change.after]]) {
+      const column = document.createElement('div');
+      const caption = document.createElement('p');
+      caption.textContent = title;
+      const code = document.createElement('pre');
+      code.textContent = content || '（无）';
+      column.append(caption, code);
+      pair.append(column);
+    }
+    details.append(heading, pair);
+  }
+  elements.timeline.append(details);
+}
+
+function addOutcome(summary, changed, hadPreview, changes) {
   if (!changed.length) {
     addMessage(summary);
     return;
   }
   addTraceLine('变更文件 · ' + changed.join('、'));
   addMessage(hadPreview ? '已更新，试试预览里的新版本。' : '网页已生成，可以直接试用预览。');
+  addChanges(changes);
 }
 
-function reportEvent(event) {
+async function applyCandidate(event) {
+  const hadPreview = Boolean(frame);
+  const candidate = makePreview(event.files);
+  try {
+    elements['build-status'].textContent = '正在检查新版预览…';
+    showView('preview');
+    const reason = await waitForPreview(candidate);
+    const result = await requestProject('/' + activeProjectId + '/preview-result', 'POST', {
+      buildId: event.buildId, accepted: !reason, reason,
+    });
+    elements['project-list'].selectedOptions[0].textContent = result.title;
+    if (!result.accepted) throw new Error(result.error);
+    files = event.files;
+    showPreview(candidate);
+    renderCode();
+    addOutcome(event.summary, event.changed, hadPreview, event.changes);
+  } finally {
+    pendingPreview = undefined;
+    if (frame !== candidate.element) candidate.element.remove();
+  }
+}
+
+async function reportEvent(event) {
   if (event.type === 'tool') {
     addToolEvent(event);
     return false;
   }
   if (event.title) elements['project-list'].selectedOptions[0].textContent = event.title;
   if (event.type === 'error') throw new Error(event.error);
-  if (event.type !== 'result') return false;
-  const hadPreview = Boolean(frame);
-  if (event.changed.length) {
-    files = event.files;
-    renderCode();
-    renderPreview();
-    showView('preview');
+  if (event.type === 'candidate') {
+    await applyCandidate(event);
+    return true;
   }
-  addOutcome(event.summary, event.changed, hadPreview);
+  if (event.type !== 'result') return false;
+  addOutcome(event.summary, event.changed, Boolean(frame));
   return true;
 }
 
@@ -163,10 +246,10 @@ async function consumeBuild(response) {
     const lines = buffer.split('\n');
     buffer = lines.pop();
     for (const line of lines) {
-      if (line.trim()) completed = reportEvent(JSON.parse(line)) || completed;
+      if (line.trim()) completed = await reportEvent(JSON.parse(line)) || completed;
     }
   }
-  if (buffer.trim()) completed = reportEvent(JSON.parse(buffer)) || completed;
+  if (buffer.trim()) completed = await reportEvent(JSON.parse(buffer)) || completed;
   if (!completed) throw new Error('构建连接提前结束，请重试。');
 }
 
@@ -182,8 +265,11 @@ function setBusy(busy) {
   elements['undo-delete'].disabled = busy;
 }
 
-async function requestProject(path = '', method = 'GET') {
-  const response = await fetch('/api/projects' + path, { method });
+async function requestProject(path = '', method = 'GET', body) {
+  const response = await fetch('/api/projects' + path, {
+    method,
+    ...(body ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {}),
+  });
   const data = await response.json();
   if (!response.ok) throw new Error(data.error || '项目暂时无法打开。');
   return data;
@@ -213,12 +299,12 @@ function showProject(project) {
     turn.events.forEach(addToolEvent);
     if (turn.error) addMessage(turn.error, 'error');
     else {
-      addOutcome(turn.summary, turn.changed, hadPreview);
+      addOutcome(turn.summary, turn.changed, hadPreview, turn.changes);
       hadPreview ||= Boolean(turn.changed.length);
     }
   }
   elements['build-status'].textContent = Object.keys(files).length ? '已保存' : '';
-  renderPreview();
+  showPreview(files['index.html'] ? makePreview(files) : null);
   renderCode();
   showView('preview');
 }
@@ -301,7 +387,7 @@ elements.compose.addEventListener('submit', async (event) => {
     addMessage(prompt, 'user');
     const response = await fetch('/api/generate', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ prompt, projectId: activeProjectId }),
+      body: JSON.stringify({ prompt, projectId: activeProjectId, previewConfirmation: true }),
     });
     await consumeBuild(response);
   } catch (error) {

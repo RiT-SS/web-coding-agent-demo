@@ -15,6 +15,7 @@ const sqlite = new DatabaseSync(':memory:');
 sqlite.exec(readFileSync('drizzle/0000_workspace.sql', 'utf8'));
 sqlite.prepare('INSERT INTO projects (id, owner, updated_at) VALUES (?, ?, ?)').run('legacy', 'existing-visitor', 1);
 sqlite.exec(readFileSync('drizzle/0001_project_deletion.sql', 'utf8'));
+sqlite.exec(readFileSync('drizzle/0002_preview_confirmation.sql', 'utf8'));
 assert.equal(sqlite.prepare('SELECT deleted_at FROM projects WHERE id = ?').get('legacy').deleted_at, null);
 const DB = { prepare(sql) {
   const query = sqlite.prepare(sql);
@@ -62,17 +63,33 @@ const nativeFetch = globalThis.fetch;
 let calls = 0;
 const missingCss = 'h1 { background: url("./missing.png"); }';
 const invalidHtml = '<img src="./missing-again.png">';
+const editedScript = 'document.title = "更新";';
+const crashScript = 'throw new Error("无法启动");';
+const updatedFiles = { ...fixtureFiles, 'app.js': editedScript };
 globalThis.fetch = async (url, options) => {
   assert.equal(url, 'https://api.openai.com/v1/chat/completions');
   assert.equal(options.redirect, 'manual');
   const input = JSON.parse(options.body);
   assert.equal(input.max_completion_tokens, 1800);
   const results = input.messages.filter((message) => message.role === 'tool');
+  const step = results.length;
+  const prompt = input.messages[1].content;
   const name = Object.keys(fixtureFiles)[results.length];
   let action = { name: 'check_project', arguments: '{}' };
+  const read = (name) => ({ name: 'read_file', arguments: JSON.stringify({ name }) });
   const write = (name, content) => ({ name: 'write_file', arguments: JSON.stringify({ name, content }) });
-  if (input.messages[1].content.includes('不可恢复')) {
-    if (results.length % 2 === 0) action = write('index.html', invalidHtml);
+  if (prompt.includes('不可恢复')) {
+    if (step === 0) action = read('index.html');
+    if (step === 1 || step === 3) action = write('index.html', invalidHtml);
+  } else if (prompt.includes('修改标题')) {
+    if (step === 0 || step === 2) action = write('app.js', editedScript);
+    if (step === 1) {
+      assert.match(JSON.parse(results.at(-1).content).error, /read_file/);
+      action = read('app.js');
+    }
+  } else if (prompt.includes('预览启动失败')) {
+    if (step === 0) action = read('app.js');
+    if (step === 1) action = write('app.js', crashScript);
   } else if (name) {
     action = write(name, name === 'style.css' ? missingCss : fixtureFiles[name]);
   } else if (results.length === 4) {
@@ -84,29 +101,62 @@ globalThis.fetch = async (url, options) => {
     usage: { prompt_tokens: 120, completion_tokens: 50 } });
 };
 try {
-  const payload = { projectId: project.id, prompt: '做一个网页' };
+  const route = '/api/projects/' + project.id;
+  const payload = { projectId: project.id, prompt: '做一个网页', previewConfirmation: true };
+  const oldClient = await request('/api/generate', { method: 'POST', cookie,
+    payload: { ...payload, previewConfirmation: false } });
+  assert.equal(oldClient.status, 409);
+  assert.equal(calls, 0);
+  const readProject = async () => (await request(route, { cookie })).json();
+  const confirm = (buildId, accepted, reason, session = cookie) => request(route + '/preview-result', {
+    method: 'POST', cookie: session, payload: { buildId, accepted, reason },
+  });
+  const eventList = async (response) => (await response.text()).trim().split('\n').map(JSON.parse);
   const response = await request('/api/generate', { method: 'POST', cookie, payload });
   const concurrent = await request('/api/generate', { method: 'POST', cookie, payload });
   assert.equal(concurrent.status, 409);
-  const events = (await response.text()).trim().split('\n').map(JSON.parse);
-  assert.equal(events.at(-1).type, 'result');
+  const events = await eventList(response);
+  const first = events.at(-1);
+  assert.equal(first.type, 'candidate');
+  assert.deepEqual((await readProject()).files, {});
+  assert.equal((await confirm(first.buildId, true, undefined, '')).status, 404);
+  assert.equal((await (await confirm(first.buildId, true)).json()).accepted, true);
+  assert.equal((await (await confirm(first.buildId, true)).json()).accepted, true);
   assert.match(events.find((event) => event.error).error, /missing\.png/);
   assert.equal(calls, 6);
-  const reopened = await (await request('/api/projects/' + project.id, { cookie })).json();
+  const reopened = await readProject();
   assert.deepEqual(reopened.files, fixtureFiles);
   assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM project_versions').get().count, 1);
   assert.equal(sqlite.prepare('SELECT SUM(micros) AS total FROM model_attempts').get().total, 1890);
+
+  const editResponse = await request('/api/generate', { method: 'POST', cookie, payload: { ...payload, prompt: '修改标题' } });
+  const edit = (await eventList(editResponse)).at(-1);
+  assert.equal(edit.type, 'candidate');
+  assert.deepEqual(edit.changes, [{ name: 'app.js', line: 1, before: fixtureFiles['app.js'], after: editedScript }]);
+  assert.deepEqual((await readProject()).files, fixtureFiles);
+  assert.equal((await (await confirm(edit.buildId, true)).json()).accepted, true);
+  assert.deepEqual((await readProject()).turns.at(-1).changes, edit.changes);
+
+  const crashResponse = await request('/api/generate', { method: 'POST', cookie, payload: { ...payload, prompt: '预览启动失败' } });
+  const crash = (await eventList(crashResponse)).at(-1);
+  assert.equal(crash.type, 'candidate');
+  assert.equal(crash.files['app.js'], crashScript);
+  const rejected = await (await confirm(crash.buildId, false, 'runtime_error')).json();
+  assert.equal(rejected.accepted, false);
+  assert.match(rejected.error, /启动时报错/);
+  assert.deepEqual((await readProject()).files, updatedFiles);
+  assert.equal((await (await confirm(crash.buildId, true)).json()).accepted, false);
+
   const failed = await request('/api/generate', { method: 'POST', cookie, payload: { ...payload, prompt: '不可恢复' } });
   assert.match(await failed.text(), /本轮构建未能完成/);
-  assert.deepEqual((await (await request('/api/projects/' + project.id, { cookie })).json()).files, fixtureFiles);
-  assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM project_versions').get().count, 1);
+  assert.deepEqual((await readProject()).files, updatedFiles);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM project_versions').get().count, 2);
   sqlite.prepare('INSERT INTO model_attempts (id, owner, micros) VALUES (?, ?, ?)').run('reserved_budget', 'other', 1_000_000);
   const capped = await request('/api/generate', { method: 'POST', cookie, payload });
   assert.match(await capped.text(), /生成额度已用完/);
-  assert.equal(calls, 10);
+  assert.equal(calls, 18);
   assert.equal((await request('/api/projects/' + example.id, { cookie })).status, 200);
 
-  const route = '/api/projects/' + project.id;
   assert.equal((await request(route, { method: 'DELETE' })).status, 404);
   assert.equal((await request(route, { method: 'DELETE', cookie, requestOrigin: 'https://other.example' })).status, 403);
   sqlite.prepare('UPDATE projects SET lock_until = ? WHERE id = ?').run(Date.now() + 5000, project.id);
@@ -118,14 +168,14 @@ try {
   const projects = await (await request('/api/projects', { cookie })).json();
   assert.ok(projects.every(({ id }) => id !== project.id));
   assert.equal((await request('/api/generate', { method: 'POST', cookie, payload })).status, 404);
-  assert.equal(calls, 10);
+  assert.equal(calls, 18);
   assert.equal((await request(route + '/restore', { method: 'POST' })).status, 404);
   const recovered = await (await request(route + '/restore', { method: 'POST', cookie })).json();
-  assert.deepEqual(recovered.files, fixtureFiles);
-  assert.equal(recovered.turns.length, 3);
-  assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM project_versions').get().count, 1);
+  assert.deepEqual(recovered.files, updatedFiles);
+  assert.equal(recovered.turns.length, 5);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM project_versions').get().count, 2);
 } finally {
   globalThis.fetch = nativeFetch;
   sqlite.close();
 }
-console.log('Verified file checks, anonymous sessions, build limits, project deletion, undo, and preservation of projects created before migration. No paid calls.');
+console.log('Verified required reads before edits, persistent change excerpts, preview acceptance and rejection, previous version preservation, visitor isolation, deletion, undo and limits. No paid calls.');
