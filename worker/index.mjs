@@ -2,6 +2,7 @@ import { assets } from 'site:assets';
 import example from './example.json';
 import { runAgent } from './agent.mjs';
 import { describeChanges } from './changes.mjs';
+import { withImages } from './images.mjs';
 import { projectUsage } from './model.mjs';
 import {
   claimProject, confirmPreview, createProject, deleteProject, getProject, getVersion, HttpError, listProjects, listVersions,
@@ -68,8 +69,9 @@ function streamBuild(env, ctx, owner, prompt, project) {
           const turn = { prompt, events, summary: result.summary, changed: result.changed };
           if (result.changed.length) {
             turn.changes = describeChanges(project.files, result.files, result.changed);
+            const preview = await withImages(env.DB, project.id, result);
             await stagePreview(env.DB, owner, project, turn, result);
-            emit({ type: 'candidate', buildId: project.requestId, changes: turn.changes, ...result });
+            emit({ type: 'candidate', buildId: project.requestId, changes: turn.changes, ...preview });
             return;
           }
           const saved = await recordTurn(env.DB, owner, project, turn, result);
@@ -125,20 +127,24 @@ async function routes(request, env, ctx, url, owner) {
   const match = /^\/api\/projects\/([^/]+)(?:\/(.*))?$/.exec(path);
   if (match && idPattern.test(match[1])) {
     const [, id, action] = match;
-    if (!action && method === 'GET') return json(await getProject(env.DB, owner, id));
+    if (!action && method === 'GET') return json(await withImages(env.DB, id, await getProject(env.DB, owner, id)));
     if (!action && method === 'DELETE') {
       await deleteProject(env.DB, owner, id);
       return json({ deleted: true });
     }
-    if (action === 'restore' && method === 'POST') return json(await restoreProject(env.DB, owner, id));
+    if (action === 'restore' && method === 'POST') return json(await withImages(env.DB, id, await restoreProject(env.DB, owner, id)));
     if (action === 'budget' && method === 'GET') {
       await getProject(env.DB, owner, id);
       return json(await projectUsage(env, id));
     }
     if (action === 'versions' && method === 'GET') return json(await listVersions(env.DB, owner, id));
     const version = /^versions\/(\d{1,9})(\/restore)?$/.exec(action ?? '');
-    if (version && !version[2] && method === 'GET') return json(await getVersion(env.DB, owner, id, Number(version[1])));
-    if (version?.[2] && method === 'POST') return json(await restoreVersion(env.DB, owner, id, Number(version[1])));
+    if (version && !version[2] && method === 'GET') {
+      return json(await withImages(env.DB, id, await getVersion(env.DB, owner, id, Number(version[1]))));
+    }
+    if (version?.[2] && method === 'POST') {
+      return json(await withImages(env.DB, id, await restoreVersion(env.DB, owner, id, Number(version[1]))));
+    }
     if (action === 'preview-result' && method === 'POST') {
       const data = await readJson(request);
       if (!idPattern.test(data?.buildId ?? '') || typeof data?.accepted !== 'boolean') {

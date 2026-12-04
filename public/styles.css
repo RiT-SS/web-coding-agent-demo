@@ -67,8 +67,12 @@ pre { margin: 0; padding: 16px; overflow: auto; color: #1e3c31; font: 13px/1.65 
 .versions-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .versions-toolbar select, .versions-toolbar button { padding: 7px 11px; border: 1px solid var(--line); border-radius: 7px; color: var(--ink); background: white; font: inherit; font-size: 14px; }
 .versions-toolbar button:not(:disabled) { color: var(--accent); border-color: #c3ded2; }
-.version-preview { flex: 1; display: flex; min-height: 0; }
+.version-preview { flex: 1; display: flex; flex-direction: column; min-height: 0; }
 .version-preview iframe { flex: 1; width: 100%; min-height: 0; border: 1px solid var(--line); border-radius: 8px; }
+.image-credits { flex: 0 0 auto; max-height: 35%; overflow: auto; padding: 8px 14px; border-top: 1px solid var(--line); color: var(--muted); font-size: 13px; background: #f9fbfa; }
+.image-credits summary { cursor: pointer; }
+.image-credits ul { margin: 7px 0 0; padding-left: 18px; line-height: 1.65; overflow-wrap: anywhere; }
+.image-credits a { color: var(--accent); }
 .message { padding: 9px 11px; margin-bottom: 9px; border-left: 2px solid #acc4b7; background: #f6faf8; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.55; }
 .message.user { border-color: #667e9e; background: #f1f5fb; }
 .build-trace { margin: 0 0 9px; padding: 8px 11px; border: 1px solid #d7e0e6; border-radius: 7px; background: #f7f9fb; color: #42576c; font-size: 14px; }

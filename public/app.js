@@ -7,10 +7,12 @@ const elements = Object.fromEntries([
 ].map((id) => [id, document.getElementById(id)]));
 
 const fileNames = ['index.html', 'style.css', 'app.js'];
-const toolLabels = { list_files: '列出文件', read_file: '读取文件', write_file: '写入文件', check_project: '检查项目' };
+const toolLabels = { list_files: '列出文件', read_file: '读取文件', write_file: '写入文件', check_project: '检查项目',
+  find_images: '搜索图片', import_images: '导入图片' };
 let files = {};
 let activeFile = fileNames[0];
 let frame;
+let imageCredits;
 let previewToken;
 let pendingPreview;
 let building = false;
@@ -57,22 +59,49 @@ function renderCode() {
   elements['file-source'].textContent = files[activeFile] ?? '生成网页后可查看源码。';
 }
 
-function makePreview(projectFiles) {
+function makeImageCredits(images) {
+  if (!images.length) return null;
+  const details = document.createElement('details');
+  details.className = 'image-credits';
+  const label = document.createElement('summary');
+  label.textContent = `素材来源（${images.length}）`;
+  const list = document.createElement('ul');
+  function link(text, href) {
+    const anchor = document.createElement('a');
+    anchor.textContent = text;
+    anchor.href = href;
+    anchor.target = '_blank';
+    anchor.rel = 'noopener noreferrer';
+    return anchor;
+  }
+  for (const { title, source, author, license, licenseUrl } of images) {
+    const item = document.createElement('li');
+    item.append(link(title || 'Wikimedia Commons 图片', source), author ? ` · ${author} · ` : ' · ',
+      licenseUrl ? link(license, licenseUrl) : license, ' · 缩略图，可按页面样式裁切或调整显示');
+    list.append(item);
+  }
+  details.append(label, list);
+  return details;
+}
+
+function makePreview(projectFiles, images = []) {
   const token = crypto.randomUUID();
   const nonce = crypto.randomUUID();
-  const payload = JSON.stringify({ files: projectFiles, token }).replaceAll('<', '\\u003c');
+  const imageData = Object.fromEntries(images.map(({ id, dataUrl }) => [id, dataUrl]));
+  const payload = JSON.stringify({ files: projectFiles, images: imageData, token }).replaceAll('<', '\\u003c');
   const bootstrap = [
     'const project = ' + payload + ';',
+    'const source = (name) => project.files[name].replace(/asset:(wm-[1-9][0-9]{0,14})(?![\\w-])/g, (ref, id) => project.images[id] || ref);',
     'const report = (kind, message) => parent.postMessage({preview: project.token, kind, message}, "*");',
     'addEventListener("error", (event) => report("error", event.message || "预览脚本出错"));',
     'addEventListener("unhandledrejection", (event) => report("error", String(event.reason)));',
     'const style = document.createElement("style");',
-    'style.textContent = project.files["style.css"];',
+    'style.textContent = source("style.css");',
     'document.head.append(style);',
-    'document.body.innerHTML = project.files["index.html"];',
+    'document.body.innerHTML = source("index.html");',
     'const script = document.createElement("script");',
     'script.nonce = document.currentScript.nonce;',
-    'script.textContent = project.files["app.js"];',
+    'script.textContent = source("app.js");',
     'document.body.append(script);',
     'report("ready", "");',
   ].join('\n');
@@ -85,12 +114,14 @@ function makePreview(projectFiles) {
     '<meta name="viewport" content="width=device-width,initial-scale=1">' +
     '<meta http-equiv="Content-Security-Policy" content="' + policy + '"></head><body>' +
     '<script nonce="' + nonce + '">' + bootstrap + '</script></body></html>';
-  return { element, token };
+  return { element, token, credits: makeImageCredits(images) };
 }
 
 function showPreview(next) {
   frame?.remove();
+  imageCredits?.remove();
   frame = next?.element;
+  imageCredits = next?.credits;
   previewToken = next?.token;
   lastPreviewFailed = false;
   elements['preview-empty'].hidden = Boolean(frame);
@@ -100,6 +131,7 @@ function showPreview(next) {
     frame.classList.remove('preview-candidate');
     frame.removeAttribute('aria-hidden');
     if (!frame.isConnected) elements.preview.append(frame);
+    if (imageCredits) elements.preview.append(imageCredits);
   }
 }
 
@@ -160,7 +192,8 @@ function addTraceLine(text) {
 }
 
 function addToolEvent(event) {
-  const detail = event.file ? ' · ' + event.file : '';
+  const imageTool = event.name === 'find_images' || event.name === 'import_images';
+  const detail = event.file ? ' · ' + event.file : imageTool && Number.isInteger(event.count) ? ' · ' + event.count + ' 张' : '';
   const outcome = event.error ? ' · ' + event.error : event.name === 'check_project' ? ' · 通过' : '';
   addTraceLine((toolLabels[event.name] || '调用工具') + detail + outcome);
 }
@@ -203,7 +236,7 @@ function addOutcome(summary, changed, hadPreview, changes) {
 
 async function applyCandidate(event) {
   const hadPreview = Boolean(frame);
-  const candidate = makePreview(event.files);
+  const candidate = makePreview(event.files, event.images);
   try {
     elements['build-status'].textContent = '正在检查新版预览…';
     showView('preview');
@@ -317,9 +350,10 @@ async function loadVersion() {
   try {
     const saved = await requestProject('/' + id + '/versions/' + revision);
     if (request !== versionRequest) return;
-    const preview = makePreview(saved.files);
+    const preview = makePreview(saved.files, saved.images);
     preview.element.title = '历史版本预览';
     elements['version-preview'].append(preview.element);
+    if (preview.credits) elements['version-preview'].append(preview.credits);
     loadedVersion = version;
     elements['version-status'].textContent = version.current ? '这是当前保存的版本。' : '这是历史预览，可以恢复为当前版本。';
     elements['restore-version'].disabled = building || version.current;
@@ -406,7 +440,7 @@ function showProject(project) {
     }
   }
   elements['build-status'].textContent = Object.keys(files).length ? '已保存' : '';
-  showPreview(files['index.html'] ? makePreview(files) : null);
+  showPreview(files['index.html'] ? makePreview(files, project?.images) : null);
   renderCode();
   showView('preview');
   void refreshBudget();

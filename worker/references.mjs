@@ -3,7 +3,8 @@ const referenceAttributes = new Set(['src', 'href', 'xlink:href', 'poster', 'bac
 
 function describeReference(value, where, allowImage) {
   const target = value.trim();
-  if (!target || target.startsWith('#') || (allowImage && /^data:image\//i.test(target))) return null;
+  if (!target || target.startsWith('#') || (allowImage &&
+      (/^data:image\//i.test(target) || /^asset:wm-[1-9][0-9]{0,14}$/.test(target)))) return null;
   const shown = '「' + target.slice(0, 120) + '」';
   if (/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(target)) {
     return where + ' 不支持此外部或独立资源 ' + shown + '。请改为页内内容或内嵌图片。';
@@ -38,7 +39,7 @@ export function findInvalidFileReference(html, css) {
       const where = 'index.html 中的 ' + name;
       let error;
       if (name === 'style') error = checkCss(value, where);
-      if (name === 'srcset' && value.trim()) error = where + ' 暂不支持，请使用 src 内嵌图片。';
+      if (name === 'srcset' && value.trim()) error = where + ' 暂不支持，请使用 src 引用项目素材。';
       if (referenceAttributes.has(name)) {
         error = describeReference(value, where, ['src', 'poster', 'background'].includes(name));
       }

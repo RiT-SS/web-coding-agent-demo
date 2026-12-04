@@ -10,6 +10,7 @@ assert.match(findInvalidFileReference('<div style="background:url(./panel.png)">
 assert.match(findInvalidFileReference('<main></main>', '@import "./extra.css";'), /@import/);
 assert.equal(findInvalidFileReference('<!-- <img src="x.png"> --><a href="#result">跳转</a>', '.note::before {content:"url(x.png)"}'), null);
 assert.equal(findInvalidFileReference('<img src="data:image/png;base64,AA==">', ''), null);
+assert.equal(findInvalidFileReference('<img src="asset:wm-123">', '.tile { background: url(asset:wm-123) }'), null);
 
 const sqlite = new DatabaseSync(':memory:');
 sqlite.exec(readFileSync('drizzle/0000_workspace.sql', 'utf8'));
@@ -18,6 +19,7 @@ sqlite.exec(readFileSync('drizzle/0001_project_deletion.sql', 'utf8'));
 sqlite.exec(readFileSync('drizzle/0002_preview_confirmation.sql', 'utf8'));
 sqlite.prepare('INSERT INTO model_attempts (id, owner, micros) VALUES (?, ?, ?)').run('legacy-usage', 'existing-visitor', 15);
 sqlite.exec(readFileSync('drizzle/0003_project_budget_and_versions.sql', 'utf8'));
+sqlite.exec(readFileSync('drizzle/0004_project_images.sql', 'utf8'));
 assert.equal(sqlite.prepare('SELECT deleted_at FROM projects WHERE id = ?').get('legacy').deleted_at, null);
 assert.deepEqual({ ...sqlite.prepare('SELECT project_id, micros FROM model_attempts WHERE id = ?').get('legacy-usage') },
   { project_id: null, micros: 15 });
@@ -73,7 +75,33 @@ const crashScript = 'throw new Error("无法启动");';
 const updatedFiles = { ...fixtureFiles, 'app.js': editedScript };
 const discardedOutput = 'TRUNCATED_OUTPUT_'.repeat(1200);
 const longScript = `document.title = "长文件";\n/* ${'valid code fixture\n'.repeat(820)} */`;
+const samplePng = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aNJkAAAAASUVORK5CYII=';
+const imageUrl = 'https://upload.wikimedia.org/wikipedia/commons/a/ab/Test.png';
+const imageFixture = {
+  'index.html': '<main><img src="asset:wm-123" width="100" height="80" alt="木箱"></main>',
+  'style.css': 'img { object-fit: cover; filter: sepia(.2); } main { background-image: url(asset:wm-123); }',
+  'app.js': 'const crate = new Image(); crate.src = "asset:wm-123";',
+};
+let imageSearches = 0;
+let imageDownloads = 0;
 globalThis.fetch = async (url, options) => {
+  if (url instanceof URL && url.hostname === 'commons.wikimedia.org') {
+    imageSearches += 1;
+    assert.equal(options.redirect, 'error');
+    assert.equal(url.pathname, '/w/api.php');
+    assert.equal(url.searchParams.get('gsrsearch'), 'wooden crate filetype:bitmap');
+    const entry = (pageid, thumburl, license) => ({ pageid, title: `File:Tile ${pageid}.png`, index: pageid,
+      imageinfo: [{ thumburl, thumbwidth: 32, thumbheight: 32, extmetadata: {
+        License: { value: license }, Artist: { value: '<b>Artist &amp; Co</b>' }, Restrictions: { value: '' },
+      } }] });
+    return Response.json({ query: { pages: [entry(123, imageUrl, 'cc-by-4.0'),
+      entry(124, 'https://outside.example/Test.png', 'cc0'), entry(125, imageUrl, 'cc-by-nc-4.0')] } });
+  }
+  if (url instanceof URL && url.href === imageUrl) {
+    imageDownloads += 1;
+    assert.equal(options.redirect, 'error');
+    return new Response(Buffer.from(samplePng, 'base64'), { headers: { 'Content-Type': 'image/png' } });
+  }
   assert.equal(url, 'https://api.openai.com/v1/chat/completions');
   assert.equal(options.redirect, 'manual');
   const input = JSON.parse(options.body);
@@ -90,7 +118,21 @@ globalThis.fetch = async (url, options) => {
   let finishReason = 'tool_calls';
   const read = (name) => ({ name: 'read_file', arguments: JSON.stringify({ name }) });
   const write = (name, content) => ({ name: 'write_file', arguments: JSON.stringify({ name, content }) });
-  if (prompt.includes('测试截断')) {
+  if (prompt.includes('测试在线素材')) {
+    if (step === 0) action = { name: 'find_images', arguments: '{"queries":["wooden crate"]}' };
+    if (step === 1) {
+      assert.deepEqual(JSON.parse(results.at(-1).content).groups[0].images.map(({ id }) => id), ['wm-123']);
+      action = { name: 'import_images', arguments: '{"ids":["wm-123"]}' };
+    }
+    if (step === 2) {
+      assert.equal(JSON.parse(results.at(-1).content).images[0].reference, 'asset:wm-123');
+      assert.ok(!options.body.includes(samplePng));
+    }
+    if (step >= 2 && step <= 4) {
+      const file = Object.keys(imageFixture)[step - 2];
+      action = write(file, imageFixture[file]);
+    }
+  } else if (prompt.includes('测试截断')) {
     const failsTwice = prompt.includes('再次失败');
     assert.ok(!options.body.includes('TRUNCATED_OUTPUT_'));
     assert.equal(input.max_completion_tokens, step === 3 ? 5500 : 3200);
@@ -248,8 +290,28 @@ try {
   const failedLong = await generateNew('测试截断后再次失败');
   assert.match(failedLong.events.at(-1).error, /两次都未返回完整的文件/);
   assert.deepEqual((await (await request(`/api/projects/${failedLong.fresh.id}`, { cookie })).json()).files, {});
+
+  const visual = await generateNew('测试在线素材');
+  const imageCandidate = visual.events.at(-1);
+  assert.equal(imageCandidate.type, 'candidate');
+  assert.equal(visual.events.find(({ name }) => name === 'import_images').count, 1);
+  assert.equal(imageSearches, 1);
+  assert.equal(imageDownloads, 1);
+  assert.deepEqual(imageCandidate.files, imageFixture);
+  assert.deepEqual(imageCandidate.images, [{ id: 'wm-123', title: 'Tile 123.png', author: 'Artist & Co',
+    license: 'CC BY 4.0', licenseUrl: 'https://creativecommons.org/licenses/by/4.0/',
+    source: 'https://commons.wikimedia.org/?curid=123', dataUrl: 'data:image/png;base64,' + samplePng }]);
+  const visualRoute = '/api/projects/' + visual.fresh.id;
+  assert.equal((await (await request(visualRoute + '/preview-result', { method: 'POST', cookie,
+    payload: { buildId: imageCandidate.buildId, accepted: true } })).json()).accepted, true);
+  assert.equal((await request(visualRoute)).status, 404);
+  const visualProject = await (await request(visualRoute, { cookie })).json();
+  const visualVersion = await (await request(visualRoute + '/versions/' + visualProject.revision, { cookie })).json();
+  assert.deepEqual(visualProject.images, imageCandidate.images);
+  assert.deepEqual(visualVersion.images, imageCandidate.images);
+  assert.equal(imageDownloads, 1);
 } finally {
   globalThis.fetch = nativeFetch;
   sqlite.close();
 }
-console.log('Verified long-file retry, bounded context, saved versions, monetary limits and prior workflow regressions. No paid calls.');
+console.log('Verified image search, import, credit, version persistence, long-file retry and monetary limits. No paid calls.');
