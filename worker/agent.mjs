@@ -1,14 +1,9 @@
 import { parse } from 'acorn';
-import { askModel, defaultOutputTokens, retryOutputTokens } from './model.mjs';
+import { askModel } from './model.mjs';
 import { findInvalidFileReference, needsInteractionScript } from './references.mjs';
-import { HttpError } from './store.mjs';
 import { imageCredits, importImage, referencedImageIds, searchImages } from './images.mjs';
 
 export const files = ['index.html', 'style.css', 'app.js'];
-const maxFileLength = 24_000;
-const maxRounds = 10;
-const recentSourceBytes = 28_000;
-const encoder = new TextEncoder();
 const writingTools = new Set(['write_file', 'edit_file']);
 const systemPrompt = `你是网页编程智能体。通过工具创建、读取和修改小型单页应用。
 可用文件为 index.html、style.css 和 app.js。index.html 必须是页面主体的 HTML 片段，不含 html/head/body 外壳、style、script 或 link；工作台会连接 CSS 和 JS。三个文件都要创建。仅使用原生浏览器 API，应用用中文响应中文需求，做出可实际操作、有完整交互并适配窄屏的结果。禁止外部依赖、网络请求、导航、内联事件和存储。按钮监听写在 app.js 中。不要在 app.js 中包裹 script 标签。
@@ -69,7 +64,7 @@ export function checkProjectScript(project) {
   return null;
 }
 
-export async function runAgent({ env, owner, projectId, prompt, currentFiles, signal, emit }) {
+export async function runAgent({ env, owner, projectId, requestId, prompt, currentFiles, signal, emit }) {
   const project = { ...currentFiles };
   const projectImages = new Map((await imageCredits(env.DB, projectId, currentFiles)).map((credit) => [credit.id, credit]));
   const searchResults = new Map();
@@ -77,11 +72,7 @@ export async function runAgent({ env, owner, projectId, prompt, currentFiles, si
   const recentSources = new Map();
   const history = [];
   let revision = 0;
-  let failedChecks = 0;
-  let outputTokens = defaultOutputTokens;
   let nextInstruction = '';
-  let searches = 0;
-  let imports = 0;
   const initialMessages = [
     { role: 'system', content: systemPrompt },
     { role: 'user', content: `当前文件：${Object.keys(project).join('、') || '空项目'}\n本轮需求：${prompt}` },
@@ -99,7 +90,6 @@ export async function runAgent({ env, owner, projectId, prompt, currentFiles, si
         queries.some((value) => typeof value !== 'string' || !value.trim() || value.length > 100)) {
       return { error: '请提供 1–6 组简短的素材关键词' };
     }
-    if (++searches > 2) return { error: '本轮图片搜索次数已用完，请使用已有结果或用代码绘制' };
     const terms = [...new Set(queries.map((value) => value.trim()))];
     const matches = await Promise.allSettled(terms.map((term) => searchImages(term, signal)));
     const groups = matches.map((entry, index) => {
@@ -121,7 +111,6 @@ export async function runAgent({ env, owner, projectId, prompt, currentFiles, si
     if (!Array.isArray(ids) || !ids.length || ids.length > 6 || ids.some((id) => !searchResults.has(id))) {
       return { error: '请选择本轮搜索返回的 1–6 个素材编号' };
     }
-    if (++imports > 2) return { error: '本轮图片导入次数已用完，请使用已导入的素材' };
     const selected = [...new Set(ids)];
     const matches = await Promise.allSettled(selected.map((id) => importImage(env.DB, projectId, searchResults.get(id), signal)));
     const failures = [];
@@ -141,7 +130,6 @@ export async function runAgent({ env, owner, projectId, prompt, currentFiles, si
   }
 
   function writeFile(name, content) {
-    if (content.length > maxFileLength) return { error: '文件内容过长' };
     if (Object.hasOwn(currentFiles, name) && !readExisting.has(name)) {
       return { error: '改动现有文件前，请先调用 read_file 读取 ' + name + '。' };
     }
@@ -182,9 +170,7 @@ export async function runAgent({ env, owner, projectId, prompt, currentFiles, si
         return editFile(args);
       case 'check_project': {
         const missing = referencedImageIds(project).filter((id) => !projectImages.has(id));
-        const result = missing.length ? { error: '图片素材尚未导入：' + missing.slice(0, 5).join('、') } : checkProject(project);
-        if (!result.ok) failedChecks += 1;
-        return result;
+        return missing.length ? { error: '图片素材尚未导入：' + missing.slice(0, 5).join('、') } : checkProject(project);
       }
       case 'find_images':
         return findImages(args.queries);
@@ -198,13 +184,8 @@ export async function runAgent({ env, owner, projectId, prompt, currentFiles, si
   function makeMessages() {
     const messages = [...initialMessages];
     const sources = new Map();
-    let usedBytes = 0;
-    for (const [name, id] of [...recentSources].reverse()) {
-      const source = `\n${name} 的源码数据：\n${project[name]}`;
-      const bytes = encoder.encode(JSON.stringify(source)).length;
-      if (usedBytes && usedBytes + bytes > recentSourceBytes) continue;
-      sources.set(id, source);
-      usedBytes += bytes;
+    for (const [name, id] of recentSources) {
+      sources.set(id, `\n${name} 的源码数据：\n${project[name]}`);
     }
     for (const batch of history) {
       messages.push({ role: 'assistant', content: null, tool_calls: batch.map(({ call }) => call) });
@@ -233,15 +214,13 @@ export async function runAgent({ env, owner, projectId, prompt, currentFiles, si
   }
 
   function retryWrite() {
-    if (outputTokens === retryOutputTokens) {
-      throw new HttpError(502, '模型两次都未返回完整的文件，已停止本轮生成。可重试，或先生成核心功能。');
-    }
-    outputTokens = retryOutputTokens;
     nextInstruction = '上一次代码输出不完整，未保存该次写入。已有文件用 edit_file 精确替换短片段或追加短模块；如果文件还不存在，先用 write_file 写入核心段落再分段追加。避免重新输出整份长文件。';
   }
 
-  for (let round = 0; round < maxRounds; round += 1) {
-    const { message, truncated } = await askModel(env, owner, projectId, makeMessages(), tools, signal, outputTokens);
+  while (true) {
+    signal.throwIfAborted();
+    const { message, truncated } = await askModel(env, owner, projectId, requestId, makeMessages(), tools, signal);
+    signal.throwIfAborted();
     if (truncated) {
       const batch = [];
       for (const call of message.tool_calls ?? []) {
@@ -264,6 +243,7 @@ export async function runAgent({ env, owner, projectId, prompt, currentFiles, si
     history.push(batch);
     let passedCheck = false;
     for (const call of message.tool_calls) {
+      signal.throwIfAborted();
       const name = call.function.name;
       let args;
       try {
@@ -279,12 +259,8 @@ export async function runAgent({ env, owner, projectId, prompt, currentFiles, si
       if (name === 'import_images' && result.images) result.args = { ids: [...result.images.map(({ id }) => id), ...(result.failures ?? [])] };
       recordTool(batch, call, files.includes(args.name) ? args.name : null, result, args.mode);
       if (name === 'check_project') passedCheck = !!result.ok;
-      if (writingTools.has(name) && result.ok) {
-        passedCheck = false;
-        outputTokens = defaultOutputTokens;
-      }
+      if (writingTools.has(name) && result.ok) passedCheck = false;
     }
-    if (failedChecks > 1) throw new Error('修复后仍未通过检查，本轮代码未应用。');
     if (passedCheck) {
       return {
         files: project,
@@ -293,6 +269,5 @@ export async function runAgent({ env, owner, projectId, prompt, currentFiles, si
       };
     }
   }
-  throw new Error('本轮达到工具调用上限，请缩小需求后重试。');
 }
 

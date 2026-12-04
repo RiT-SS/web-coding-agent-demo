@@ -48,6 +48,7 @@ textarea { width: 100%; resize: vertical; min-height: 72px; max-height: 200px; b
 #project-budget { color: var(--ink); }
 #submit { flex-shrink: 0; }
 #submit { color: white; background: var(--accent); border-radius: 8px; border: 0; padding: 8px 13px; font-size: 14px; font-weight: 640; }
+#submit.stop-action { background: #8d3832; }
 .views { display: flex; align-items: center; gap: 4px; }
 .views button { color: var(--muted); border: 0; background: transparent; padding: 7px 13px; border-radius: 7px; font-size: 14px; }
 .views button[aria-pressed="true"] { background: #e7f2ec; color: var(--accent); font-weight: 700; }

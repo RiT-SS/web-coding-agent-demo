@@ -17,6 +17,7 @@ let previewToken;
 let fitPreview = true;
 let pendingPreview;
 let building = false;
+let activeBuild;
 let lastPreviewFailed = false;
 let activeProjectId = null;
 let modelConfigured = false;
@@ -283,16 +284,21 @@ function addOutcome(summary, changed, hadPreview, changes) {
   addChanges(changes);
 }
 
-async function applyCandidate(event) {
+async function applyCandidate(event, build) {
   const hadPreview = Boolean(frame);
   const candidate = makePreview(event.files, event.images);
   try {
     elements['build-status'].textContent = '正在检查新版预览…';
     showView('preview');
     const reason = await waitForPreview(candidate);
-    const result = await requestProject('/' + activeProjectId + '/preview-result', 'POST', {
+    const signal = build.controller.signal;
+    signal.throwIfAborted();
+    build.confirming = true;
+    const result = await requestProject('/' + build.projectId + '/preview-result', 'POST', {
       buildId: event.buildId, accepted: !reason, reason,
-    });
+    }, signal);
+    signal.throwIfAborted();
+    build.confirming = false;
     elements['project-list'].selectedOptions[0].textContent = result.title;
     if (!result.accepted) throw new Error(result.error);
     files = event.files;
@@ -305,15 +311,20 @@ async function applyCandidate(event) {
   }
 }
 
-async function reportEvent(event) {
+async function reportEvent(event, build) {
+  build.controller.signal.throwIfAborted();
   if (event.type === 'tool') {
     addToolEvent(event);
     return false;
   }
   if (event.title) elements['project-list'].selectedOptions[0].textContent = event.title;
+  if (event.type === 'stopped') {
+    build.controller.abort();
+    build.controller.signal.throwIfAborted();
+  }
   if (event.type === 'error') throw new Error(event.error);
   if (event.type === 'candidate') {
-    await applyCandidate(event);
+    await applyCandidate(event, build);
     return true;
   }
   if (event.type !== 'result') return false;
@@ -321,7 +332,7 @@ async function reportEvent(event) {
   return true;
 }
 
-async function consumeBuild(response) {
+async function consumeBuild(response, build) {
   if (!response.ok) {
     const payload = await response.json().catch(() => ({}));
     throw new Error(payload.error || '构建请求失败。');
@@ -333,18 +344,26 @@ async function consumeBuild(response) {
     const lines = buffer.split('\n');
     buffer = lines.pop();
     for (const line of lines) {
-      if (line.trim()) completed = await reportEvent(JSON.parse(line)) || completed;
+      if (line.trim()) completed = await reportEvent(JSON.parse(line), build) || completed;
     }
   }
-  if (buffer.trim()) completed = await reportEvent(JSON.parse(buffer)) || completed;
+  if (buffer.trim()) completed = await reportEvent(JSON.parse(buffer), build) || completed;
   if (!completed) throw new Error('构建连接提前结束，请重试。');
+}
+
+function updateSubmitAction() {
+  const button = elements.submit;
+  const stopping = activeBuild?.controller.signal.aborted;
+  button.type = activeBuild ? 'button' : 'submit';
+  button.textContent = activeBuild ? (stopping ? '正在停止…' : '停止生成') : frame ? '继续修改' : '生成网页';
+  button.classList.toggle('stop-action', Boolean(activeBuild));
+  button.disabled = activeBuild ? stopping : building || !modelConfigured;
 }
 
 function setBusy(busy) {
   building = busy;
-  elements.submit.textContent = frame ? '继续修改' : '生成网页';
+  updateSubmitAction();
   elements.prompt.placeholder = frame ? '例如，加一个按人数分摊的选项…' : '例如，做一个能按人数分摊的费用计算器…';
-  elements.submit.disabled = busy || !modelConfigured;
   elements['new-project'].disabled = busy;
   elements['open-example'].disabled = busy;
   elements['project-list'].disabled = busy || !elements['project-list'].options.length;
@@ -355,9 +374,9 @@ function setBusy(busy) {
   elements['restore-version'].disabled = busy || !loadedVersion || loadedVersion.current;
 }
 
-async function requestProject(path = '', method = 'GET', body) {
+async function requestProject(path = '', method = 'GET', body, signal) {
   const response = await fetch('/api/projects' + path, {
-    method,
+    method, signal,
     ...(body ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {}),
   });
   const data = await response.json();
@@ -379,7 +398,7 @@ async function refreshBudget() {
   try {
     const data = await requestProject('/' + id + '/budget');
     if (request !== budgetRequest) return;
-    const reserved = data.reservedMicros ? '，含预留 ' + usd(data.reservedMicros) : '';
+    const reserved = data.reservedMicros ? '，含预留或估算 ' + usd(data.reservedMicros) : '';
     meter.textContent = '项目额度 ' + usd(data.usedMicros) + ' / ' + usd(data.limitMicros) + reserved;
   } catch {
     if (request === budgetRequest) meter.textContent = '项目额度暂不可读';
@@ -563,30 +582,61 @@ elements.compose.addEventListener('submit', async (event) => {
   event.preventDefault();
   const prompt = elements.prompt.value.trim();
   if (building || !prompt || !modelConfigured) return;
+  const build = { id: crypto.randomUUID(), controller: new AbortController() };
+  activeBuild = build;
   setBusy(true);
   let failed = false;
+  let stopped = false;
   try {
     if (!activeProjectId) showProject(await requestProject('', 'POST'));
+    const signal = build.controller.signal;
+    signal.throwIfAborted();
+    build.projectId = activeProjectId;
     elements.prompt.value = '';
     trace = undefined;
     elements['build-status'].textContent = frame ? '正在修改网页…' : '正在生成网页…';
     addMessage(prompt, 'user');
     const response = await fetch('/api/generate', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ prompt, projectId: activeProjectId, previewConfirmation: true }),
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, signal,
+      body: JSON.stringify({ prompt, projectId: build.projectId, buildId: build.id, previewConfirmation: true }),
     });
-    await consumeBuild(response);
+    await consumeBuild(response, build);
   } catch (error) {
-    failed = true;
-    addMessage(error.message, 'error');
+    stopped = build.controller.signal.aborted;
+    if (stopped) {
+      try {
+        await build.stopRequest;
+        if (build.confirming) showProject(await requestProject('/' + build.projectId));
+        addMessage('已停止生成。');
+      } catch {
+        addMessage('连接已断开，暂时无法确认服务器的停止状态。', 'error');
+      }
+    } else {
+      failed = true;
+      addMessage(error.message, 'error');
+    }
     if (!elements.prompt.value) elements.prompt.value = prompt;
   } finally {
-    elements['build-status'].textContent = failed ? '本轮未完成' :
+    activeBuild = null;
+    elements['build-status'].textContent = stopped ? '已停止生成' : failed ? '本轮未完成' :
       lastPreviewFailed ? '预览有错误' : frame ? '预览就绪' : '';
     setBusy(false);
     elements.prompt.focus();
     void refreshBudget();
   }
+});
+
+elements.submit.addEventListener('click', () => {
+  const build = activeBuild;
+  if (!build || build.controller.signal.aborted) return;
+  if (build.projectId) {
+    build.stopRequest = requestProject('/' + build.projectId + '/stop', 'POST', { buildId: build.id }, AbortSignal.timeout(10_000));
+    void build.stopRequest.catch(() => {});
+  }
+  build.controller.abort();
+  pendingPreview?.finish('stopped');
+  updateSubmitAction();
+  elements['build-status'].textContent = '正在停止生成…';
 });
 
 elements.prompt.addEventListener('keydown', (event) => {
@@ -633,7 +683,7 @@ elements['project-list'].addEventListener('change', () => {
 void initializeProjects();
 fetch('/api/status').then((response) => response.json()).then(({ configured }) => {
   modelConfigured = configured;
-  elements.submit.disabled = building || !configured;
+  updateSubmitAction();
   elements['model-status'].textContent = configured ? '' : '在线生成暂不可用';
 }).catch(() => {
   elements['model-status'].textContent = '服务未连接';

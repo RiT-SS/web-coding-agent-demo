@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>网页工坊 · Atoms Demo</title>
-  <link rel="stylesheet" href="/styles.css?v=preview-fit">
-  <script type="module" src="/app.js?v=incremental-edits"></script>
+  <link rel="stylesheet" href="/styles.css?v=stop-generation">
+  <script type="module" src="/app.js?v=stop-generation"></script>
 </head>
 <body>
   <header class="topbar">
@@ -33,7 +33,7 @@
       </div>
       <form id="compose" class="compose">
         <label for="prompt" class="visually-hidden">描述你想做的网页</label>
-        <textarea id="prompt" rows="3" maxlength="2500" placeholder="例如，做一个能按人数分摊的费用计算器…" required></textarea>
+        <textarea id="prompt" rows="3" placeholder="例如，做一个能按人数分摊的费用计算器…" required></textarea>
         <div class="compose-footer">
           <div class="compose-meta"><span id="project-budget" class="muted" role="status" hidden></span><span class="muted">Ctrl + Enter 发送</span></div>
           <button id="submit" type="submit" disabled>生成网页</button>

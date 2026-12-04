@@ -24,6 +24,7 @@ sqlite.exec(readFileSync('drizzle/0002_preview_confirmation.sql', 'utf8'));
 sqlite.prepare('INSERT INTO model_attempts (id, owner, micros) VALUES (?, ?, ?)').run('legacy-usage', 'existing-visitor', 15);
 sqlite.exec(readFileSync('drizzle/0003_project_budget_and_versions.sql', 'utf8'));
 sqlite.exec(readFileSync('drizzle/0004_project_images.sql', 'utf8'));
+sqlite.exec(readFileSync('drizzle/0005_stopped_builds.sql', 'utf8'));
 assert.equal(sqlite.prepare('SELECT deleted_at FROM projects WHERE id = ?').get('legacy').deleted_at, null);
 assert.deepEqual({ ...sqlite.prepare('SELECT project_id, micros FROM model_attempts WHERE id = ?').get('legacy-usage') },
   { project_id: null, micros: 15 });
@@ -38,9 +39,10 @@ const DB = { prepare(sql) {
 const env = { DB };
 const origin = 'https://workbench.example';
 const ctx = { waitUntil(task) { void task; } };
-const request = (path, { method = 'GET', cookie, payload, requestOrigin = origin } = {}) => site.fetch(
+const request = (path, { method = 'GET', cookie, payload, requestOrigin = origin, signal } = {}) => site.fetch(
   new Request(origin + path, {
     method,
+    signal,
     headers: {
       ...(method !== 'GET' ? { Origin: requestOrigin } : {}),
       ...(cookie ? { Cookie: cookie } : {}),
@@ -79,7 +81,7 @@ const crashScript = 'throw new Error("无法启动");';
 const updatedFiles = { ...fixtureFiles, 'app.js': editedScript };
 const discardedOutput = 'TRUNCATED_OUTPUT_'.repeat(1200);
 const longScriptStart = 'document.title = "长文件";';
-const longScriptParts = Array.from({ length: 2 }, (_, i) => `/* Part ${i + 1}\n${'valid code fixture\n'.repeat(410)} */`);
+const longScriptParts = Array.from({ length: 2 }, (_, i) => `/* Part ${i + 1}\n${'valid code fixture\n'.repeat(820)} */`);
 const longScript = [longScriptStart, ...longScriptParts].join('\n');
 const samplePng = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aNJkAAAAASUVORK5CYII=';
 const imageUrl = 'https://upload.wikimedia.org/wikipedia/commons/a/ab/Test.png';
@@ -90,6 +92,18 @@ const imageFixture = {
 };
 let imageSearches = 0;
 let imageDownloads = 0;
+let blocked;
+const encoder = new TextEncoder();
+function eventChunk(value) { return encoder.encode('data: ' + JSON.stringify(value) + '\n\n'); }
+function complete(delta, reason) {
+  return new Response(new ReadableStream({ start(controller) {
+    for (const item of delta) controller.enqueue(eventChunk({ choices: [{ delta: item, finish_reason: null }] }));
+    controller.enqueue(eventChunk({ choices: [{ delta: {}, finish_reason: reason }] }));
+    controller.enqueue(eventChunk({ choices: [], usage: { prompt_tokens: 120, completion_tokens: 50 } }));
+    controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+    controller.close();
+  } }), { headers: { 'Content-Type': 'text/event-stream' } });
+}
 globalThis.fetch = async (url, options) => {
   if (url instanceof URL && url.hostname === 'commons.wikimedia.org') {
     imageSearches += 1;
@@ -111,13 +125,25 @@ globalThis.fetch = async (url, options) => {
   assert.equal(url, 'https://api.openai.com/v1/chat/completions');
   assert.equal(options.redirect, 'manual');
   const input = JSON.parse(options.body);
+  assert.equal(input.stream_options.include_usage, true);
+  assert.ok(input.max_completion_tokens > 5500 && input.max_completion_tokens < 112_000);
   const results = input.messages.filter((message) => message.role === 'tool');
   const step = results.length;
   const prompt = input.messages[1].content;
-  if (prompt.includes('预算探测')) {
+  if (prompt.includes('预算探测') || (prompt.includes('测试长输入和多轮') && step === 30)) {
     calls += 1;
-    return Response.json({ choices: [{ message: { content: '已读取。' } }],
-      usage: { prompt_tokens: 120, completion_tokens: 50 } });
+    return complete([{ content: '已读取。' }], 'stop');
+  }
+  if (prompt.includes('等待用户停止')) {
+    calls += 1;
+    return new Response(new ReadableStream({ start(controller) {
+      options.signal.addEventListener('abort', () => {
+        controller.error(options.signal.reason);
+        blocked.aborted();
+      }, { once: true });
+      controller.enqueue(eventChunk({ choices: [{ delta: { content: '尚未结束' }, finish_reason: null }] }));
+      blocked.started();
+    } }), { headers: { 'Content-Type': 'text/event-stream' } });
   }
   const name = Object.keys(fixtureFiles)[results.length];
   let action = { name: 'check_project', arguments: '{}' };
@@ -125,7 +151,10 @@ globalThis.fetch = async (url, options) => {
   const read = (name) => ({ name: 'read_file', arguments: JSON.stringify({ name }) });
   const write = (name, content) => ({ name: 'write_file', arguments: JSON.stringify({ name, content }) });
   const edit = (name, mode, earlier, content) => ({ name: 'edit_file', arguments: JSON.stringify({ name, mode, earlier, content }) });
-  if (prompt.includes('测试缺少交互脚本')) {
+  if (prompt.includes('测试长输入和多轮')) {
+    assert.ok(prompt.length > 100_000);
+    action = { name: 'list_files', arguments: '{}' };
+  } else if (prompt.includes('测试缺少交互脚本')) {
     if (step === 0) action = write('index.html', '<main><button id="start">开始</button><p id="status">准备就绪</p></main>');
     if (step === 1) action = write('style.css', 'main { padding: 1rem }');
     if (step === 2) action = write('app.js', '');
@@ -148,24 +177,23 @@ globalThis.fetch = async (url, options) => {
       action = write(file, imageFixture[file]);
     }
   } else if (prompt.includes('测试截断')) {
-    const failsTwice = prompt.includes('再次失败');
     assert.ok(!options.body.includes('TRUNCATED_OUTPUT_'));
-    assert.equal(input.max_completion_tokens, step === 3 ? 5500 : 3200);
     if (step < 2) {
       action = write(name, fixtureFiles[name]);
-    } else if (step === 2 || (step === 3 && failsTwice)) {
+    } else if (step === 2 || step === 3) {
       action = { name: 'write_file', arguments: '{"name":"app.js","content":"' + discardedOutput };
-      if (!failsTwice) finishReason = 'length';
-    } else if (step === 3) {
+      finishReason = 'length';
+    } else if (step === 4) {
       assert.ok(results.some(({ content }) => content.includes(fixtureFiles['index.html'])));
       assert.match(input.messages.at(-1).content, /分段追加/);
       action = write('app.js', longScriptStart);
-    } else if (step === 4 || step === 5) {
-      action = edit('app.js', 'append', '', longScriptParts[step - 4]);
+    } else if (step === 5 || step === 6) {
+      action = edit('app.js', 'append', '', longScriptParts[step - 5]);
     }
   } else if (prompt.includes('不可恢复')) {
     if (step === 0) action = read('index.html');
     if (step === 1 || step === 3) action = write('index.html', invalidHtml);
+    if (step >= 5) return Response.json({ error: { code: 'context_length_exceeded' } }, { status: 400 });
   } else if (prompt.includes('修改标题')) {
     if (step === 0 || step === 2) action = edit('app.js', 'replace', '"示例"', '"更新"');
     if (step === 1) {
@@ -182,8 +210,13 @@ globalThis.fetch = async (url, options) => {
     action = write('style.css', fixtureFiles['style.css']);
   }
   calls += 1;
-  return Response.json({ choices: [{ finish_reason: finishReason, message: { tool_calls: [{ id: 'test_' + calls, type: 'function', function: action }] } }],
-    usage: { prompt_tokens: 120, completion_tokens: 50 } });
+  const mid = Math.ceil(action.arguments.length / 2);
+  return complete([
+    { tool_calls: [{ index: 0, id: 'test_' + calls, type: 'function', function: {
+      name: action.name, arguments: action.arguments.slice(0, mid),
+    } }] },
+    { tool_calls: [{ index: 0, function: { arguments: action.arguments.slice(mid) } }] },
+  ], finishReason);
 };
 try {
   const route = '/api/projects/' + project.id;
@@ -234,7 +267,7 @@ try {
   assert.equal((await (await confirm(crash.buildId, true)).json()).accepted, false);
 
   const failed = await request('/api/generate', { method: 'POST', cookie, payload: { ...payload, prompt: '不可恢复' } });
-  assert.match(await failed.text(), /本轮构建未能完成/);
+  assert.match(await failed.text(), /模型服务提示本次内容超出其可处理的范围/);
   assert.deepEqual((await readProject()).files, updatedFiles);
   assert.equal(versionCount(), 2);
   assert.equal(calls, 18);
@@ -253,7 +286,7 @@ try {
   const budgetRoute = route + '/budget';
   assert.equal((await request(budgetRoute)).status, 404);
   assert.deepEqual(await (await request(budgetRoute, { cookie })).json(),
-    { usedMicros: 5670, reservedMicros: 0, limitMicros: 200000 });
+    { usedMicros: 5670, reservedMicros: 0, limitMicros: 500000 });
   const legacyUse = sqlite.prepare('INSERT INTO model_attempts (id, owner, micros) VALUES (?, ?, 1)');
   for (let i = 0; i < 85; i += 1) legacyUse.run('outside-project-' + i, owner);
   const projectUse = sqlite.prepare('INSERT INTO model_attempts (id, owner, project_id, micros) VALUES (?, ?, ?, ?)');
@@ -262,13 +295,13 @@ try {
     payload: { ...payload, projectId, prompt: '预算探测' } })).text();
   assert.match(await probe(project.id), /已读取/);
   assert.equal(calls, 19);
-  projectUse.run('project_limit', owner, project.id, 190000);
+  projectUse.run('project_limit', owner, project.id, 494000);
   assert.match(await probe(project.id), /本项目的剩余金额不足/);
   assert.match(await probe(example.id), /已读取/);
   assert.equal(calls, 20);
   sqlite.prepare('INSERT INTO model_attempts (id, owner, micros) VALUES (?, ?, ?)').run('reserved_budget', 'other', 1_000_000);
-  assert.match(await probe(example.id), /全站的剩余金额不足/);
-  assert.equal(calls, 20);
+  assert.match(await probe(example.id), /已读取/);
+  assert.equal(calls, 21);
   assert.equal((await request('/api/projects/' + example.id, { cookie })).status, 200);
 
   assert.equal((await request(route, { method: 'DELETE' })).status, 404);
@@ -282,14 +315,13 @@ try {
   const projects = await (await request('/api/projects', { cookie })).json();
   assert.ok(projects.every(({ id }) => id !== project.id));
   assert.equal((await request('/api/generate', { method: 'POST', cookie, payload })).status, 404);
-  assert.equal(calls, 20);
+  assert.equal(calls, 21);
   assert.equal((await request(route + '/restore', { method: 'POST' })).status, 404);
   const recovered = await (await request(route + '/restore', { method: 'POST', cookie })).json();
   assert.deepEqual(recovered.files, fixtureFiles);
   assert.equal(recovered.turns.length, 7);
   assert.equal(versionCount(), 3);
 
-  sqlite.prepare('DELETE FROM model_attempts WHERE id = ?').run('reserved_budget');
   const generateNew = async (prompt) => {
     const fresh = await (await request('/api/projects', { method: 'POST', cookie })).json();
     const response = await request('/api/generate', {
@@ -298,7 +330,7 @@ try {
     return { fresh, events: await eventList(response) };
   };
   const long = await generateNew('测试截断后成功');
-  assert.match(long.events.find((event) => event.error).error, /截断/);
+  assert.equal(long.events.filter((event) => event.error?.includes('截断')).length, 2);
   const longCandidate = long.events.at(-1);
   assert.equal(longCandidate.type, 'candidate');
   assert.equal(longCandidate.files['app.js'], longScript);
@@ -306,9 +338,9 @@ try {
   assert.equal((await (await request(`/api/projects/${long.fresh.id}/preview-result`, {
     method: 'POST', cookie, payload: { buildId: longCandidate.buildId, accepted: true },
   })).json()).accepted, true);
-  const failedLong = await generateNew('测试截断后再次失败');
-  assert.match(failedLong.events.at(-1).error, /两次都未返回完整的文件/);
-  assert.deepEqual((await (await request(`/api/projects/${failedLong.fresh.id}`, { cookie })).json()).files, {});
+  const many = await generateNew('测试长输入和多轮 ' + 'a'.repeat(101_000));
+  assert.equal(many.events.filter(({ name }) => name === 'list_files').length, 30);
+  assert.equal(many.events.at(-1).type, 'result');
 
   const visual = await generateNew('测试在线素材');
   const imageCandidate = visual.events.at(-1);
@@ -341,8 +373,36 @@ try {
   const legacyGame = await (await request('/api/projects/' + interactive.fresh.id, { cookie })).json();
   assert.match(legacyGame.previewIssue, /app.js 缺少交互逻辑/);
   assert.equal(legacyGame.files['app.js'], '');
+
+  const stopPayload = { ...payload, projectId: example.id, buildId: crypto.randomUUID(), prompt: '等待用户停止' };
+  const stopRoute = '/api/projects/' + example.id + '/stop';
+  let started;
+  let aborted;
+  const starting = new Promise((resolve) => { started = resolve; });
+  const aborting = new Promise((resolve) => { aborted = resolve; });
+  blocked = { started, aborted };
+  const baseline = await (await request('/api/projects/' + example.id, { cookie })).json();
+  const inFlight = await request('/api/generate', { method: 'POST', cookie, payload: stopPayload });
+  await starting;
+  const stopping = { method: 'POST', payload: { buildId: stopPayload.buildId } };
+  assert.equal((await request(stopRoute, stopping)).status, 404);
+  const clock = Date.now();
+  assert.deepEqual(await (await request(stopRoute, { ...stopping, cookie })).json(), { stopped: true });
+  const stopEvents = await eventList(inFlight);
+  await aborting;
+  assert.equal(stopEvents.at(-1).type, 'stopped');
+  assert.ok(Date.now() - clock < 2500);
+  assert.deepEqual(await (await request('/api/projects/' + example.id, { cookie })).json(), baseline);
+  const stoppedBudget = await (await request('/api/projects/' + example.id + '/budget', { cookie })).json();
+  assert.ok(stoppedBudget.usedMicros < 100_000 && stoppedBudget.reservedMicros > 0);
+  assert.match(await probe(example.id), /已读取/);
+  const early = { ...stopPayload, buildId: crypto.randomUUID(), prompt: '预算探测' };
+  assert.equal((await request(stopRoute, { method: 'POST', cookie, payload: { buildId: early.buildId } })).status, 200);
+  const startedBefore = calls;
+  assert.equal((await request('/api/generate', { method: 'POST', cookie, payload: early })).status, 409);
+  assert.equal(calls, startedBefore);
 } finally {
   globalThis.fetch = nativeFetch;
   sqlite.close();
 }
-console.log('Verified localized edits, staged writes after truncation, interactive script validation, saved previews, image import and monetary limits. No paid calls.');
+console.log('Verified 30 model rounds, long prompts and files, per-project $0.50 accounting, and stopping an active or not-yet-started build. No paid calls.');

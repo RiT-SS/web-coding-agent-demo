@@ -5,12 +5,10 @@ import { describeChanges } from './changes.mjs';
 import { withImages } from './images.mjs';
 import { projectUsage } from './model.mjs';
 import {
-  claimProject, confirmPreview, createProject, deleteProject, getProject, getVersion, HttpError, listProjects, listVersions,
-  recordTurn, restoreProject, stagePreview,
+  claimProject, confirmPreview, createProject, deleteProject, getProject, getVersion, HttpError, keepProjectBuild,
+  listProjects, listVersions, recordTurn, restoreProject, stagePreview, stopProjectBuild,
 } from './store.mjs';
 
-const maxPromptLength = 2500;
-const maxRequestBytes = 12_000;
 const idPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const encoder = new TextEncoder();
 
@@ -33,16 +31,8 @@ async function readJson(request) {
   if (request.headers.get('content-type')?.split(';')[0] !== 'application/json') {
     throw new HttpError(415, '需要 JSON 请求。');
   }
-  const decoder = new TextDecoder();
-  let text = '';
-  let bytes = 0;
-  for await (const chunk of request.body ?? []) {
-    bytes += chunk.byteLength;
-    if (bytes > maxRequestBytes) throw new HttpError(413, '请求内容过长。');
-    text += decoder.decode(chunk, { stream: true });
-  }
   try {
-    return JSON.parse(text + decoder.decode());
+    return await request.json();
   } catch {
     throw new HttpError(400, '请求内容无法读取。');
   }
@@ -51,18 +41,52 @@ async function readJson(request) {
 async function readPrompt(request) {
   const data = await readJson(request);
   const prompt = typeof data?.prompt === 'string' ? data.prompt.trim() : '';
-  if (!prompt || prompt.length > maxPromptLength || !idPattern.test(data?.projectId ?? '')) {
-    throw new HttpError(400, '请选择项目并提供 1–2500 字的需求。');
+  if (!prompt || !idPattern.test(data?.projectId ?? '')) {
+    throw new HttpError(400, '请选择项目并输入需求。');
   }
+  if (data.buildId !== undefined && !idPattern.test(data.buildId)) throw new HttpError(400, '生成请求编号无效。');
   if (data.previewConfirmation !== true) {
     throw new HttpError(409, '工作台已更新，请刷新页面后继续修改。');
   }
-  return { prompt, projectId: data.projectId };
+  return { prompt, projectId: data.projectId, buildId: data.buildId };
 }
 
-function streamBuild(env, ctx, owner, prompt, project) {
+async function waitForStoppedUsage(db, projectId, requestId) {
+  const deadline = Date.now() + 3000;
+  do {
+    const pending = await db.prepare('SELECT 1 FROM model_attempts WHERE project_id = ? AND request_id = ? AND pending = 1 LIMIT 1')
+      .bind(projectId, requestId).first();
+    if (!pending) return;
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  } while (Date.now() < deadline);
+}
+
+function streamBuild(env, ctx, owner, prompt, project, requestSignal) {
+  const build = new AbortController();
+  let finished = false;
+  let timer;
+  let nextRenewal = Date.now() + 60_000;
+  function disconnected() {
+    if (finished || build.signal.aborted) return;
+    build.abort();
+    ctx.waitUntil(stopProjectBuild(env.DB, owner, project.id, project.requestId).catch(() => {}));
+  }
+  async function watchBuild() {
+    if (finished || build.signal.aborted) return;
+    const renew = Date.now() >= nextRenewal;
+    try {
+      if (!await keepProjectBuild(env.DB, owner, project, renew)) build.abort();
+      if (renew) nextRenewal = Date.now() + 60_000;
+    } catch (error) {
+      console.warn('Build status check failed:', error.name);
+    }
+    if (!finished && !build.signal.aborted) timer = setTimeout(watchBuild, 750);
+  }
   const output = new ReadableStream({
     start(controller) {
+      requestSignal.addEventListener('abort', disconnected, { once: true });
+      if (requestSignal.aborted) disconnected();
+      timer = setTimeout(watchBuild, 750);
       const events = [];
       function emit(event) {
         if (event.type === 'tool') events.push(event);
@@ -70,12 +94,14 @@ function streamBuild(env, ctx, owner, prompt, project) {
       }
       ctx.waitUntil((async () => {
         try {
-          const result = await runAgent({ env, owner, projectId: project.id, prompt, currentFiles: project.files,
-            signal: AbortSignal.timeout(112_000), emit });
+          const result = await runAgent({ env, owner, projectId: project.id, requestId: project.requestId,
+            prompt, currentFiles: project.files, signal: build.signal, emit });
+          build.signal.throwIfAborted();
           const turn = { prompt, events, summary: result.summary, changed: result.changed };
           if (result.changed.length) {
             turn.changes = describeChanges(project.files, result.files, result.changed);
             const preview = await withImages(env.DB, project.id, result);
+            build.signal.throwIfAborted();
             await stagePreview(env.DB, owner, project, turn, result);
             emit({ type: 'candidate', buildId: project.requestId, changes: turn.changes, ...preview });
             return;
@@ -83,6 +109,10 @@ function streamBuild(env, ctx, owner, prompt, project) {
           const saved = await recordTurn(env.DB, owner, project, turn, result);
           emit({ type: 'result', ...result, ...saved });
         } catch (error) {
+          if (build.signal.aborted) {
+            emit({ type: 'stopped' });
+            return;
+          }
           const message = error.name === 'TimeoutError' ? '本轮构建超时。' :
             error instanceof HttpError ? error.message : '本轮构建未能完成，已保留上一版代码。';
           let saved;
@@ -91,10 +121,14 @@ function streamBuild(env, ctx, owner, prompt, project) {
           } catch { /* a stale lease may no longer update this project */ }
           emit({ type: 'error', error: message, ...saved });
         } finally {
+          finished = true;
+          clearTimeout(timer);
+          requestSignal.removeEventListener('abort', disconnected);
           try { controller.close(); } catch { /* visitor navigated away */ }
         }
       })());
     },
+    cancel: disconnected,
   });
   return new Response(output, { headers: { 'Content-Type': 'application/x-ndjson; charset=utf-8', 'Cache-Control': 'no-store' } });
 }
@@ -143,6 +177,13 @@ async function routes(request, env, ctx, url, owner) {
       await getProject(env.DB, owner, id);
       return json(await projectUsage(env, id));
     }
+    if (action === 'stop' && method === 'POST') {
+      const data = await readJson(request);
+      if (!idPattern.test(data?.buildId ?? '')) throw new HttpError(400, '生成请求编号无效。');
+      await stopProjectBuild(env.DB, owner, id, data.buildId);
+      await waitForStoppedUsage(env.DB, id, data.buildId);
+      return json({ stopped: true });
+    }
     if (action === 'versions' && method === 'GET') return json(await listVersions(env.DB, owner, id));
     const version = /^versions\/(\d{1,9})(\/restore)?$/.exec(action ?? '');
     if (version && !version[2] && method === 'GET') {
@@ -161,9 +202,9 @@ async function routes(request, env, ctx, url, owner) {
   }
   if (method === 'POST' && path === '/api/generate') {
     if (!env.OPENAI_API_KEY) throw new HttpError(503, '在线生成暂不可用，可以先打开预置示例。');
-    const { prompt, projectId } = await readPrompt(request);
-    const project = await claimProject(env.DB, owner, projectId);
-    return streamBuild(env, ctx, owner, prompt, project);
+    const { prompt, projectId, buildId } = await readPrompt(request);
+    const project = await claimProject(env.DB, owner, projectId, buildId);
+    return streamBuild(env, ctx, owner, prompt, project, request.signal);
   }
   return json({ error: '页面不存在。' }, 404);
 }

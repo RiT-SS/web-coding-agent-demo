@@ -89,17 +89,47 @@ export async function restoreProject(db, owner, id) {
   throw new HttpError(429, '项目已满，请先删除一个项目再撤销。');
 }
 
-export async function claimProject(db, owner, id) {
-  const requestId = crypto.randomUUID();
+export async function claimProject(db, owner, id, requestId = crypto.randomUUID()) {
   const now = Date.now();
   const row = await db.prepare(`
     UPDATE projects SET lock_id = ?, lock_until = ?, pending_preview = NULL
     WHERE id = ? AND owner = ? AND deleted_at IS NULL AND lock_until <= ?
+      AND NOT EXISTS (SELECT 1 FROM stopped_builds WHERE project_id = projects.id AND request_id = ?)
     RETURNING ${projectFields}
-  `).bind(requestId, now + leaseMs, id, owner, now).first();
+  `).bind(requestId, now + leaseMs, id, owner, now, requestId).first();
   if (row) return { ...decode(row), requestId };
   await getProject(db, owner, id);
+  const stopped = await db.prepare('SELECT 1 FROM stopped_builds WHERE project_id = ? AND request_id = ?')
+    .bind(id, requestId).first();
+  if (stopped) throw new HttpError(409, '本轮生成已停止。');
   throw new HttpError(409, '此项目正在构建，请稍后重试。');
+}
+
+export async function stopProjectBuild(db, owner, id, requestId) {
+  const now = Date.now();
+  const row = await db.prepare(`
+    INSERT INTO stopped_builds (project_id, request_id, stopped_at)
+    SELECT id, ?, ? FROM projects WHERE id = ? AND owner = ? AND deleted_at IS NULL
+    ON CONFLICT (project_id, request_id) DO UPDATE SET stopped_at = excluded.stopped_at
+    RETURNING request_id
+  `).bind(requestId, now, id, owner).first();
+  if (!row) throw new HttpError(404, '找不到这个项目。');
+  await db.prepare(`
+    UPDATE projects SET lock_id = NULL, lock_until = 0, pending_preview = NULL
+    WHERE id = ? AND owner = ? AND lock_id = ?
+  `).bind(id, owner, requestId).run();
+  await db.prepare('DELETE FROM stopped_builds WHERE project_id = ? AND stopped_at < ?')
+    .bind(id, now - 86_400_000).run();
+}
+
+export async function keepProjectBuild(db, owner, { id, requestId }, renew) {
+  const active = `id = ? AND owner = ? AND lock_id = ? AND deleted_at IS NULL
+    AND NOT EXISTS (SELECT 1 FROM stopped_builds WHERE project_id = projects.id AND request_id = projects.lock_id)`;
+  if (renew) {
+    return Boolean(await db.prepare(`UPDATE projects SET lock_until = ? WHERE ${active} RETURNING id`)
+      .bind(Date.now() + leaseMs, id, owner, requestId).first());
+  }
+  return Boolean(await db.prepare(`SELECT id FROM projects WHERE ${active}`).bind(id, owner, requestId).first());
 }
 
 export async function recordTurn(db, owner, project, turn, result) {
@@ -109,6 +139,7 @@ export async function recordTurn(db, owner, project, turn, result) {
     UPDATE projects SET title = ?, files = ?, turns = ?, revision = revision + 1,
       updated_at = ?, lock_id = NULL, lock_until = 0, pending_preview = NULL
     WHERE id = ? AND owner = ? AND deleted_at IS NULL AND lock_id = ? AND revision = ?
+      AND NOT EXISTS (SELECT 1 FROM stopped_builds WHERE project_id = projects.id AND request_id = projects.lock_id)
     RETURNING title, revision
   `).bind(title, JSON.stringify(result?.files ?? project.files), JSON.stringify(turns), Date.now(),
     project.id, owner, project.requestId, project.revision).first();
@@ -120,6 +151,7 @@ export async function stagePreview(db, owner, project, turn, result) {
   const staged = await db.prepare(`
     UPDATE projects SET pending_preview = ?, lock_until = ?
     WHERE id = ? AND owner = ? AND deleted_at IS NULL AND lock_id = ? AND revision = ?
+      AND NOT EXISTS (SELECT 1 FROM stopped_builds WHERE project_id = projects.id AND request_id = projects.lock_id)
     RETURNING id
   `).bind(JSON.stringify({ turn, result }), Date.now() + previewLeaseMs,
     project.id, owner, project.requestId, project.revision).first();

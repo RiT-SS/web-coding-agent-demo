@@ -1,20 +1,13 @@
 import { HttpError } from './store.mjs';
 
 const model = 'gpt-5.4-mini';
-export const defaultOutputTokens = 3200;
-export const retryOutputTokens = 5500;
-const maxBodyBytes = 100_000;
-const siteMicros = 1_000_000;
-const defaultProjectMicros = 200_000;
+const projectMicros = 500_000;
+const inputMicros = 0.75;
+const outputMicros = 4.5;
+const encoder = new TextEncoder();
 
 function cost(input, output) {
-  return Math.ceil(input * 0.75 + output * 4.5);
-}
-
-function projectLimit(env) {
-  if (env.DEMO_PROJECT_BUDGET_USD == null) return defaultProjectMicros;
-  const amount = Math.round(Number(env.DEMO_PROJECT_BUDGET_USD) * 1_000_000);
-  return Number.isSafeInteger(amount) && amount >= 0 && amount <= siteMicros ? amount : defaultProjectMicros;
+  return Math.ceil(input * inputMicros + output * outputMicros);
 }
 
 export async function projectUsage(env, projectId) {
@@ -23,72 +16,137 @@ export async function projectUsage(env, projectId) {
       coalesce(sum(CASE WHEN input_tokens IS NULL THEN micros ELSE 0 END), 0) AS reserved
     FROM model_attempts WHERE project_id = ?
   `).bind(projectId).first();
-  return { usedMicros: row.used, reservedMicros: row.reserved, limitMicros: projectLimit(env) };
+  return { usedMicros: row.used, reservedMicros: row.reserved, limitMicros: projectMicros };
 }
 
-async function reserve(env, owner, projectId, body, outputTokens) {
-  const bytes = new TextEncoder().encode(body).byteLength;
-  if (bytes > maxBodyBytes) throw new HttpError(400, '本轮代码上下文过长，请缩小修改范围。');
+async function reserve(env, owner, projectId, requestId, inputEstimate) {
+  const usage = await projectUsage(env, projectId);
+  const remaining = projectMicros - usage.usedMicros;
+  const outputTokens = Math.floor((remaining - cost(inputEstimate, 0)) / outputMicros);
+  const error = '本项目的剩余金额不足以发出下一次模型请求。已保存的版本仍可打开。';
+  if (outputTokens < 1) throw new HttpError(429, error);
   const id = crypto.randomUUID();
-  const estimate = cost(bytes + 1024, outputTokens);
+  const reserved = cost(inputEstimate, outputTokens);
   const row = await env.DB.prepare(`
-    INSERT INTO model_attempts (id, owner, project_id, micros)
-    SELECT ?, ?, ?, ?
+    INSERT INTO model_attempts (id, owner, project_id, micros, request_id, pending)
+    SELECT ?, ?, ?, ?, ?, 1
     WHERE (SELECT coalesce(sum(micros), 0) FROM model_attempts WHERE project_id = ?) + ? <= ?
-      AND (SELECT coalesce(sum(micros), 0) FROM model_attempts) + ? <= ?
+      AND EXISTS (SELECT 1 FROM projects WHERE id = ? AND owner = ? AND lock_id = ? AND deleted_at IS NULL)
+      AND NOT EXISTS (SELECT 1 FROM stopped_builds WHERE project_id = ? AND request_id = ?)
     RETURNING id
-  `).bind(id, owner, projectId, estimate, projectId, estimate, projectLimit(env), estimate, siteMicros).first();
-  if (!row) {
-    const usage = await projectUsage(env, projectId);
-    if (usage.usedMicros + estimate > usage.limitMicros) {
-      throw new HttpError(429, '本项目的剩余金额不足以发出下一次模型请求。已保存的版本仍可打开。');
+  `).bind(id, owner, projectId, reserved, requestId, projectId, reserved, projectMicros,
+    projectId, owner, requestId, projectId, requestId).first();
+  if (!row) throw new HttpError(429, error);
+  return { id, outputTokens, reserved };
+}
+
+async function readCompletion(response, updates, signal) {
+  if (!response.headers.get('Content-Type')?.includes('text/event-stream')) {
+    const reply = await response.json();
+    updates.usage = reply.usage;
+    return reply.choices?.[0];
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  const calls = [];
+  let content = '';
+  let reason = null;
+  let pending = '';
+  let finished = false;
+
+  function addText(value) {
+    if (typeof value !== 'string') return '';
+    updates.outputBytes += encoder.encode(value).byteLength;
+    return value;
+  }
+
+  function handle(line) {
+    if (!line.startsWith('data:')) return;
+    const data = line.slice(5).trim();
+    if (data === '[DONE]') { finished = true; return; }
+    const chunk = JSON.parse(data);
+    if (chunk.error) throw new HttpError(502, '模型响应提前中断。');
+    if (chunk.usage) updates.usage = chunk.usage;
+    const choice = chunk.choices?.[0];
+    if (!choice) return;
+    reason = choice.finish_reason || reason;
+    content += addText(choice.delta?.content ?? choice.delta?.refusal);
+    for (const delta of choice.delta?.tool_calls ?? []) {
+      const call = calls[delta.index] ??= { type: 'function', function: { name: '', arguments: '' } };
+      if (delta.id) call.id = delta.id;
+      call.function.name += addText(delta.function?.name);
+      call.function.arguments += addText(delta.function?.arguments);
     }
-    throw new HttpError(429, '全站的剩余金额不足以发出下一次模型请求。已保存的版本仍可打开。');
   }
-  return id;
-}
 
-async function settle(db, id, usage) {
-  const input = usage?.prompt_tokens;
-  const output = usage?.completion_tokens;
-  if (Number.isSafeInteger(input) && input >= 0 && Number.isSafeInteger(output) && output >= 0) {
-    await db.prepare('UPDATE model_attempts SET micros = ?, input_tokens = ?, output_tokens = ? WHERE id = ?')
-      .bind(cost(input, output), input, output, id).run();
-  }
-}
-
-export async function askModel(env, owner, projectId, messages, tools, signal, outputTokens = defaultOutputTokens) {
-  const body = JSON.stringify({
-    model, messages, tools, parallel_tool_calls: false, max_completion_tokens: outputTokens,
-    reasoning_effort: 'none', store: false,
-  });
-  let phase = 'reserve';
-  let response;
-  let reply;
+  const interrupt = () => { void reader.cancel(signal.reason).catch(() => {}); };
+  signal.addEventListener('abort', interrupt, { once: true });
   try {
-    const id = await reserve(env, owner, projectId, body, outputTokens);
-    phase = 'request';
-    response = await fetch('https://api.openai.com/v1/chat/completions', {
+    while (!finished) {
+      signal.throwIfAborted();
+      const chunk = await reader.read();
+      signal.throwIfAborted();
+      if (chunk.done) break;
+      const lines = (pending + decoder.decode(chunk.value, { stream: true })).split('\n');
+      pending = lines.pop();
+      for (const line of lines) handle(line);
+    }
+    if (!finished && pending) handle(pending + decoder.decode());
+    if (!reason) throw new HttpError(502, '模型响应提前中断。');
+    return { finish_reason: reason, message: { content, ...(calls.length ? { tool_calls: calls } : {}) } };
+  } finally {
+    signal.removeEventListener('abort', interrupt);
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
+
+async function settle(db, reservation, updates, inputEstimate) {
+  const input = updates.usage?.prompt_tokens;
+  const output = updates.usage?.completion_tokens;
+  if (Number.isSafeInteger(input) && input >= 0 && Number.isSafeInteger(output) && output >= 0) {
+    await db.prepare('UPDATE model_attempts SET micros = ?, input_tokens = ?, output_tokens = ?, pending = 0 WHERE id = ?')
+      .bind(cost(input, output), input, output, reservation.id).run();
+  } else if (!updates.dispatched || updates.rejected) {
+    await db.prepare('DELETE FROM model_attempts WHERE id = ?').bind(reservation.id).run();
+  } else {
+    const estimated = cost(inputEstimate, Math.min(reservation.outputTokens, updates.outputBytes));
+    await db.prepare('UPDATE model_attempts SET micros = ?, pending = 0 WHERE id = ?')
+      .bind(Math.min(reservation.reserved, estimated), reservation.id).run();
+  }
+}
+
+export async function askModel(env, owner, projectId, requestId, messages, tools, signal) {
+  signal.throwIfAborted();
+  const payload = {
+    model, messages, tools, parallel_tool_calls: false, stream: true, stream_options: { include_usage: true },
+    reasoning_effort: 'none', service_tier: 'default', store: false,
+  };
+  // Reserve for the serialized prompt and ask the API to stop before it can exceed the balance.
+  const inputEstimate = encoder.encode(JSON.stringify(payload)).byteLength + 1024;
+  const reservation = await reserve(env, owner, projectId, requestId, inputEstimate);
+  const updates = { dispatched: false, rejected: false, outputBytes: 0, usage: null };
+  try {
+    signal.throwIfAborted();
+    updates.dispatched = true;
+    const response = await fetch('https://api.openai.com/v1/chat/completions', {
       method: 'POST',
       headers: { Authorization: 'Bearer ' + env.OPENAI_API_KEY, 'Content-Type': 'application/json' },
-      body, signal, redirect: 'manual',
+      body: JSON.stringify({ ...payload, max_completion_tokens: reservation.outputTokens }), signal, redirect: 'manual',
     });
-    reply = await response.json().catch(() => ({}));
-    phase = 'settle';
-    await settle(env.DB, id, reply.usage);
-  } catch (error) {
-    if (!(error instanceof HttpError)) {
-      const detail = String(error?.message ?? '').replaceAll(env.OPENAI_API_KEY, '[redacted]').slice(0, 240);
-      console.error('Model request failed', phase, error?.name, detail);
+    if (!response.ok) {
+      updates.rejected = response.status >= 400 && response.status < 500;
+      const reply = await response.json().catch(() => ({}));
+      updates.usage = reply.usage;
+      console.warn('Model API rejected the request', response.status, reply.error?.code);
+      if (reply.error?.code === 'context_length_exceeded') throw new HttpError(502, '模型服务提示本次内容超出其可处理的范围。');
+      throw new HttpError(502, response.status === 429 ? '模型服务暂时限流或额度不足。' : '模型服务请求失败。');
     }
-    throw error;
+    const choice = await readCompletion(response, updates, signal);
+    signal.throwIfAborted();
+    if (!choice?.message) throw new HttpError(502, '模型没有返回有效消息。');
+    return { message: choice.message, truncated: choice.finish_reason === 'length' };
+  } finally {
+    await settle(env.DB, reservation, updates, inputEstimate);
   }
-  if (!response.ok) {
-    console.warn('Model API rejected the request', response.status);
-    // Keep failed requests reserved unless the API reports actual usage.
-    throw new HttpError(502, response.status === 429 ? '模型服务暂时限流或额度不足。' : '模型服务请求失败。');
-  }
-  const choice = reply.choices?.[0];
-  if (!choice?.message) throw new HttpError(502, '模型没有返回有效消息。');
-  return { message: choice.message, truncated: choice.finish_reason === 'length' };
 }
