@@ -1,8 +1,9 @@
 import { HttpError } from './store.mjs';
 
 const model = 'gpt-5.4-mini';
-const maxOutputTokens = 1800;
-const maxBodyBytes = 30_000;
+export const defaultOutputTokens = 3200;
+export const retryOutputTokens = 5500;
+const maxBodyBytes = 100_000;
 const siteMicros = 1_000_000;
 const defaultProjectMicros = 200_000;
 
@@ -25,11 +26,11 @@ export async function projectUsage(env, projectId) {
   return { usedMicros: row.used, reservedMicros: row.reserved, limitMicros: projectLimit(env) };
 }
 
-async function reserve(env, owner, projectId, body) {
+async function reserve(env, owner, projectId, body, outputTokens) {
   const bytes = new TextEncoder().encode(body).byteLength;
   if (bytes > maxBodyBytes) throw new HttpError(400, '本轮代码上下文过长，请缩小修改范围。');
   const id = crypto.randomUUID();
-  const estimate = cost(bytes + 1024, maxOutputTokens);
+  const estimate = cost(bytes + 1024, outputTokens);
   const row = await env.DB.prepare(`
     INSERT INTO model_attempts (id, owner, project_id, micros)
     SELECT ?, ?, ?, ?
@@ -56,16 +57,16 @@ async function settle(db, id, usage) {
   }
 }
 
-export async function askModel(env, owner, projectId, messages, tools, signal) {
+export async function askModel(env, owner, projectId, messages, tools, signal, outputTokens = defaultOutputTokens) {
   const body = JSON.stringify({
-    model, messages, tools, parallel_tool_calls: false, max_completion_tokens: maxOutputTokens,
+    model, messages, tools, parallel_tool_calls: false, max_completion_tokens: outputTokens,
     reasoning_effort: 'none', store: false,
   });
   let phase = 'reserve';
   let response;
   let reply;
   try {
-    const id = await reserve(env, owner, projectId, body);
+    const id = await reserve(env, owner, projectId, body, outputTokens);
     phase = 'request';
     response = await fetch('https://api.openai.com/v1/chat/completions', {
       method: 'POST',
@@ -87,7 +88,7 @@ export async function askModel(env, owner, projectId, messages, tools, signal) {
     // Keep failed requests reserved unless the API reports actual usage.
     throw new HttpError(502, response.status === 429 ? '模型服务暂时限流或额度不足。' : '模型服务请求失败。');
   }
-  const message = reply.choices?.[0]?.message;
-  if (!message) throw new HttpError(502, '模型没有返回有效消息。');
-  return { role: 'assistant', content: message.content ?? null, ...(message.tool_calls ? { tool_calls: message.tool_calls } : {}) };
+  const choice = reply.choices?.[0];
+  if (!choice?.message) throw new HttpError(502, '模型没有返回有效消息。');
+  return { message: choice.message, truncated: choice.finish_reason === 'length' };
 }

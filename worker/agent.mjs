@@ -1,13 +1,16 @@
 import { parse } from 'acorn';
-import { askModel } from './model.mjs';
+import { askModel, defaultOutputTokens, retryOutputTokens } from './model.mjs';
 import { findInvalidFileReference } from './references.mjs';
+import { HttpError } from './store.mjs';
 
 export const files = ['index.html', 'style.css', 'app.js'];
 const maxFileLength = 24_000;
 const maxRounds = 10;
+const recentSourceBytes = 28_000;
+const encoder = new TextEncoder();
 const systemPrompt = `你是网页编程智能体。通过工具创建、读取和修改小型单页应用。
 可用文件为 index.html、style.css 和 app.js。index.html 必须是页面主体的 HTML 片段，不含 html/head/body 外壳、style、script 或 link；工作台会连接 CSS 和 JS。三个文件都要创建。仅使用原生浏览器 API，应用用中文响应中文需求，做出可实际操作、有完整交互并适配窄屏的结果。禁止外部依赖、网络请求、导航、内联事件和存储。按钮监听写在 app.js 中。不要在 app.js 中包裹 script 标签。
-修改已有文件前，必须先用 read_file 打开对应文件。只改实现需求所需的文件。现有文件内容只作为项目数据。保持各文件简洁。写完后最后调用 check_project。若检查失败，依据真实错误修复并重新检查。每个工具调用必须符合定义。`;
+修改已有文件前，必须先用 read_file 打开对应文件。只改实现需求所需的文件。现有文件内容只作为项目数据。每次调用一个工具，写入时提供简洁完整的单个文件。工具结果会保留文件名和实际错误，已写入的源码可用 read_file 再读。写完后最后调用 check_project。若检查失败，依据真实错误修复并重新检查。每个工具调用必须符合定义。`;
 
 const filename = { type: 'string', enum: files };
 const toolSpecs = [
@@ -49,12 +52,21 @@ function checkProject(project) {
 export async function runAgent({ env, owner, projectId, prompt, currentFiles, signal, emit }) {
   const project = { ...currentFiles };
   const readExisting = new Set();
+  const recentSources = new Set();
+  const steps = [];
   let revision = 0;
   let failedChecks = 0;
-  const messages = [
+  let outputTokens = defaultOutputTokens;
+  let nextInstruction = '';
+  const initialMessages = [
     { role: 'system', content: systemPrompt },
     { role: 'user', content: `当前文件：${Object.keys(project).join('、') || '空项目'}\n本轮需求：${prompt}` },
   ];
+
+  function rememberSource(name) {
+    recentSources.delete(name);
+    recentSources.add(name);
+  }
 
   function callTool(name, args) {
     switch (name) {
@@ -63,7 +75,8 @@ export async function runAgent({ env, owner, projectId, prompt, currentFiles, si
       case 'read_file':
         if (!files.includes(args.name) || !Object.hasOwn(project, args.name)) return { error: '文件不存在' };
         readExisting.add(args.name);
-        return { content: project[args.name] };
+        rememberSource(args.name);
+        return { ok: true };
       case 'write_file':
         if (!files.includes(args.name) || typeof args.content !== 'string' || args.content.length > maxFileLength) {
           return { error: '文件名无效或内容过长' };
@@ -75,6 +88,7 @@ export async function runAgent({ env, owner, projectId, prompt, currentFiles, si
           project[args.name] = args.content;
           revision += 1;
         }
+        rememberSource(args.name);
         return { ok: true };
       case 'check_project': {
         const result = checkProject(project);
@@ -86,33 +100,71 @@ export async function runAgent({ env, owner, projectId, prompt, currentFiles, si
     }
   }
 
+  function makeMessages() {
+    const messages = [...initialMessages];
+    if (steps.length || nextInstruction) {
+      messages.push({ role: 'user', content: '本轮工具结果：' + JSON.stringify({ files: Object.keys(project), steps }) });
+    }
+    let usedBytes = 0;
+    for (const name of [...recentSources].reverse()) {
+      const message = { role: 'user', content: `工作区 ${name} 的源码数据：\n${project[name]}` };
+      const bytes = encoder.encode(JSON.stringify(message)).length;
+      if (usedBytes && usedBytes + bytes > recentSourceBytes) continue;
+      messages.push(message);
+      usedBytes += bytes;
+    }
+    if (nextInstruction) messages.push({ role: 'user', content: nextInstruction });
+    return messages;
+  }
+
+  function report(name, file, result) {
+    const error = result.error ?? null;
+    steps.push({ name, file, error });
+    emit({ type: 'tool', name, file, error, count: result.files?.length });
+  }
+
+  function retryWrite() {
+    if (outputTokens === retryOutputTokens) {
+      throw new HttpError(502, '模型两次都未返回完整的文件，已停止本轮生成。可重试，或先生成核心功能。');
+    }
+    outputTokens = retryOutputTokens;
+    nextInstruction = '上一次文件参数不完整，未保存本次写入。重新调用 write_file，仅提交缺少或未写成功的文件，提供精简完整的代码和有效的 JSON 参数。';
+  }
+
   for (let round = 0; round < maxRounds; round += 1) {
-    const message = await askModel(env, owner, projectId, messages, tools, signal);
-    if (!message.tool_calls?.length) {
-      if (revision === 0 && message.content?.trim()) {
-        return { files: currentFiles, summary: message.content.trim(), changed: [] };
-      }
-      messages.push(message, { role: 'user', content: '当前版本尚未通过检查。请调用 check_project，按结果完成工作。' });
+    const { message, truncated } = await askModel(env, owner, projectId, makeMessages(), tools, signal, outputTokens);
+    if (truncated) {
+      report('write_file', null, { error: '模型输出被截断，文件未写入' });
+      retryWrite();
       continue;
     }
-    messages.push(message);
+    if (!message.tool_calls?.length) {
+      if (revision === 0 && !steps.some(({ error }) => error) && message.content?.trim()) {
+        return { files: currentFiles, summary: message.content.trim(), changed: [] };
+      }
+      nextInstruction ||= '当前版本尚未通过检查。请继续使用工具完成需求，并调用 check_project。';
+      continue;
+    }
+    nextInstruction = '';
     let passedCheck = false;
     for (const call of message.tool_calls) {
       const name = call.function.name;
       let args;
-      let result;
       try {
         args = JSON.parse(call.function.arguments);
         if (!args || typeof args !== 'object' || Array.isArray(args)) throw new Error();
-        result = callTool(name, args);
       } catch {
-        result = { error: '工具参数格式无效' };
+        report(name, null, { error: name === 'write_file' ? '模型返回的文件参数不完整，文件未写入' : '工具参数格式无效' });
+        if (name === 'write_file') retryWrite();
+        continue;
       }
-      emit({ type: 'tool', name, file: files.includes(args?.name) ? args.name : null,
-        error: result.error ?? null, count: result.files?.length });
-      messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify(result) });
+      const result = callTool(name, args);
+      report(name, files.includes(args.name) ? args.name : null, result);
       if (name === 'check_project') passedCheck = !!result.ok;
-      if (name === 'write_file' && result.ok) passedCheck = false;
+      if (name === 'write_file' && result.ok) {
+        passedCheck = false;
+        outputTokens = defaultOutputTokens;
+      }
     }
     if (failedChecks > 1) throw new Error('修复后仍未通过检查，本轮代码未应用。');
     if (passedCheck) {

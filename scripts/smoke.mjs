@@ -71,12 +71,14 @@ const invalidHtml = '<img src="./missing-again.png">';
 const editedScript = 'document.title = "更新";';
 const crashScript = 'throw new Error("无法启动");';
 const updatedFiles = { ...fixtureFiles, 'app.js': editedScript };
+const discardedOutput = 'TRUNCATED_OUTPUT_'.repeat(1200);
+const longScript = `document.title = "长文件";\n/* ${'valid code fixture\n'.repeat(820)} */`;
 globalThis.fetch = async (url, options) => {
   assert.equal(url, 'https://api.openai.com/v1/chat/completions');
   assert.equal(options.redirect, 'manual');
   const input = JSON.parse(options.body);
-  assert.equal(input.max_completion_tokens, 1800);
-  const results = input.messages.filter((message) => message.role === 'tool');
+  const trace = input.messages.find((message) => message.content.startsWith('本轮工具结果：'));
+  const results = trace ? JSON.parse(trace.content.slice('本轮工具结果：'.length)).steps : [];
   const step = results.length;
   const prompt = input.messages[1].content;
   if (prompt.includes('预算探测')) {
@@ -86,15 +88,29 @@ globalThis.fetch = async (url, options) => {
   }
   const name = Object.keys(fixtureFiles)[results.length];
   let action = { name: 'check_project', arguments: '{}' };
+  let finishReason = 'tool_calls';
   const read = (name) => ({ name: 'read_file', arguments: JSON.stringify({ name }) });
   const write = (name, content) => ({ name: 'write_file', arguments: JSON.stringify({ name, content }) });
-  if (prompt.includes('不可恢复')) {
+  if (prompt.includes('测试截断')) {
+    const failsTwice = prompt.includes('再次失败');
+    assert.ok(!options.body.includes('TRUNCATED_OUTPUT_'));
+    assert.equal(input.max_completion_tokens, step === 3 ? 5500 : 3200);
+    if (step < 2) {
+      action = write(name, fixtureFiles[name]);
+    } else if (step === 2 || (step === 3 && failsTwice)) {
+      action = { name: 'write_file', arguments: '{"name":"app.js","content":"' + discardedOutput };
+      if (!failsTwice) finishReason = 'length';
+    } else if (step === 3) {
+      assert.ok(input.messages.some(({ content }) => content.includes(fixtureFiles['index.html'])));
+      action = write('app.js', longScript);
+    }
+  } else if (prompt.includes('不可恢复')) {
     if (step === 0) action = read('index.html');
     if (step === 1 || step === 3) action = write('index.html', invalidHtml);
   } else if (prompt.includes('修改标题')) {
     if (step === 0 || step === 2) action = write('app.js', editedScript);
     if (step === 1) {
-      assert.match(JSON.parse(results.at(-1).content).error, /read_file/);
+      assert.match(results.at(-1).error, /read_file/);
       action = read('app.js');
     }
   } else if (prompt.includes('预览启动失败')) {
@@ -103,11 +119,11 @@ globalThis.fetch = async (url, options) => {
   } else if (name) {
     action = write(name, name === 'style.css' ? missingCss : fixtureFiles[name]);
   } else if (results.length === 4) {
-    assert.match(JSON.parse(results.at(-1).content).error, /未提供的本地文件.*missing\.png/);
+    assert.match(results.at(-1).error, /未提供的本地文件.*missing\.png/);
     action = write('style.css', fixtureFiles['style.css']);
   }
   calls += 1;
-  return Response.json({ choices: [{ message: { tool_calls: [{ id: 'test_' + calls, type: 'function', function: action }] } }],
+  return Response.json({ choices: [{ finish_reason: finishReason, message: { tool_calls: [{ id: 'test_' + calls, type: 'function', function: action }] } }],
     usage: { prompt_tokens: 120, completion_tokens: 50 } });
 };
 try {
@@ -213,8 +229,28 @@ try {
   assert.deepEqual(recovered.files, fixtureFiles);
   assert.equal(recovered.turns.length, 7);
   assert.equal(versionCount(), 3);
+
+  sqlite.prepare('DELETE FROM model_attempts WHERE id = ?').run('reserved_budget');
+  const generateNew = async (prompt) => {
+    const fresh = await (await request('/api/projects', { method: 'POST', cookie })).json();
+    const response = await request('/api/generate', {
+      method: 'POST', cookie, payload: { ...payload, projectId: fresh.id, prompt },
+    });
+    return { fresh, events: await eventList(response) };
+  };
+  const long = await generateNew('测试截断后成功');
+  assert.match(long.events.find((event) => event.error).error, /截断/);
+  const longCandidate = long.events.at(-1);
+  assert.equal(longCandidate.type, 'candidate');
+  assert.equal(longCandidate.files['app.js'], longScript);
+  assert.equal((await (await request(`/api/projects/${long.fresh.id}/preview-result`, {
+    method: 'POST', cookie, payload: { buildId: longCandidate.buildId, accepted: true },
+  })).json()).accepted, true);
+  const failedLong = await generateNew('测试截断后再次失败');
+  assert.match(failedLong.events.at(-1).error, /两次都未返回完整的文件/);
+  assert.deepEqual((await (await request(`/api/projects/${failedLong.fresh.id}`, { cookie })).json()).files, {});
 } finally {
   globalThis.fetch = nativeFetch;
   sqlite.close();
 }
-console.log('Verified saved version preview and restoration, per-project monetary limits after 24 project calls and 80 site calls, legacy spend, independent project budgets and old workflow regressions. No paid calls.');
+console.log('Verified long-file retry, bounded context, saved versions, monetary limits and prior workflow regressions. No paid calls.');
