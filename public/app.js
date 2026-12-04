@@ -552,13 +552,33 @@ async function consumeBuild(response, build) {
   }
   let buffer = '';
   let completed = false;
-  for await (const chunk of response.body.pipeThrough(new TextDecoderStream())) {
+  async function append(chunk) {
     buffer += chunk;
     const lines = buffer.split('\n');
     buffer = lines.pop();
     for (const line of lines) {
       if (line.trim()) completed = await reportEvent(JSON.parse(line), build) || completed;
     }
+  }
+
+  const body = response.body;
+  if (typeof body?.getReader === 'function' && typeof TextDecoder === 'function') {
+    const decoder = new TextDecoder();
+    const reader = body.getReader();
+    let ended = false;
+    try {
+      while (!ended) {
+        const { value, done } = await reader.read();
+        ended = done;
+        if (!done) await append(decoder.decode(value, { stream: true }));
+      }
+      await append(decoder.decode());
+    } finally {
+      if (!ended) await reader.cancel().catch(() => {});
+      reader.releaseLock();
+    }
+  } else {
+    await append(await response.text());
   }
   if (buffer.trim()) completed = await reportEvent(JSON.parse(buffer), build) || completed;
   if (!completed) throw new Error('构建连接提前结束，请重试。');
