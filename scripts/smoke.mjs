@@ -78,7 +78,9 @@ const editedScript = 'document.title = "更新";';
 const crashScript = 'throw new Error("无法启动");';
 const updatedFiles = { ...fixtureFiles, 'app.js': editedScript };
 const discardedOutput = 'TRUNCATED_OUTPUT_'.repeat(1200);
-const longScript = `document.title = "长文件";\n/* ${'valid code fixture\n'.repeat(820)} */`;
+const longScriptStart = 'document.title = "长文件";';
+const longScriptParts = Array.from({ length: 2 }, (_, i) => `/* Part ${i + 1}\n${'valid code fixture\n'.repeat(410)} */`);
+const longScript = [longScriptStart, ...longScriptParts].join('\n');
 const samplePng = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aNJkAAAAASUVORK5CYII=';
 const imageUrl = 'https://upload.wikimedia.org/wikipedia/commons/a/ab/Test.png';
 const imageFixture = {
@@ -122,6 +124,7 @@ globalThis.fetch = async (url, options) => {
   let finishReason = 'tool_calls';
   const read = (name) => ({ name: 'read_file', arguments: JSON.stringify({ name }) });
   const write = (name, content) => ({ name: 'write_file', arguments: JSON.stringify({ name, content }) });
+  const edit = (name, mode, earlier, content) => ({ name: 'edit_file', arguments: JSON.stringify({ name, mode, earlier, content }) });
   if (prompt.includes('测试缺少交互脚本')) {
     if (step === 0) action = write('index.html', '<main><button id="start">开始</button><p id="status">准备就绪</p></main>');
     if (step === 1) action = write('style.css', 'main { padding: 1rem }');
@@ -155,13 +158,16 @@ globalThis.fetch = async (url, options) => {
       if (!failsTwice) finishReason = 'length';
     } else if (step === 3) {
       assert.ok(results.some(({ content }) => content.includes(fixtureFiles['index.html'])));
-      action = write('app.js', longScript);
+      assert.match(input.messages.at(-1).content, /分段追加/);
+      action = write('app.js', longScriptStart);
+    } else if (step === 4 || step === 5) {
+      action = edit('app.js', 'append', '', longScriptParts[step - 4]);
     }
   } else if (prompt.includes('不可恢复')) {
     if (step === 0) action = read('index.html');
     if (step === 1 || step === 3) action = write('index.html', invalidHtml);
   } else if (prompt.includes('修改标题')) {
-    if (step === 0 || step === 2) action = write('app.js', editedScript);
+    if (step === 0 || step === 2) action = edit('app.js', 'replace', '"示例"', '"更新"');
     if (step === 1) {
       assert.match(JSON.parse(results.at(-1).content).error, /read_file/);
       action = read('app.js');
@@ -296,6 +302,7 @@ try {
   const longCandidate = long.events.at(-1);
   assert.equal(longCandidate.type, 'candidate');
   assert.equal(longCandidate.files['app.js'], longScript);
+  assert.equal(long.events.filter(({ name, error }) => name === 'edit_file' && !error).length, 2);
   assert.equal((await (await request(`/api/projects/${long.fresh.id}/preview-result`, {
     method: 'POST', cookie, payload: { buildId: longCandidate.buildId, accepted: true },
   })).json()).accepted, true);
@@ -338,4 +345,4 @@ try {
   globalThis.fetch = nativeFetch;
   sqlite.close();
 }
-console.log('Verified interactive script validation and recovery, saved previews, image import, long-file retry and monetary limits. No paid calls.');
+console.log('Verified localized edits, staged writes after truncation, interactive script validation, saved previews, image import and monetary limits. No paid calls.');

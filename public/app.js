@@ -7,7 +7,7 @@ const elements = Object.fromEntries([
 ].map((id) => [id, document.getElementById(id)]));
 
 const fileNames = ['index.html', 'style.css', 'app.js'];
-const toolLabels = { list_files: '列出文件', read_file: '读取文件', write_file: '写入文件', check_project: '检查项目',
+const toolLabels = { list_files: '列出文件', read_file: '读取文件', write_file: '写入文件', edit_file: '局部编辑', check_project: '检查项目',
   find_images: '搜索图片', import_images: '导入图片' };
 let files = {};
 let activeFile = fileNames[0];
