@@ -6,6 +6,7 @@ import { PDFDocument } from 'pdf-lib';
 import site from '../dist/server/index.js';
 import { findInvalidFileReference } from '../worker/references.mjs';
 import { checkProjectScript } from '../worker/agent.mjs';
+import { sqliteD1 } from './sqlite-d1.mjs';
 
 assert.match(findInvalidFileReference('<img src="./missing.png">', ''), /未提供的本地文件.*missing\.png/);
 assert.match(findInvalidFileReference('<a href="another.html">打开</a>', ''), /another\.html/);
@@ -32,26 +33,7 @@ sqlite.exec(readFileSync('drizzle/0007_model_attempt_times.sql', 'utf8'));
 assert.equal(sqlite.prepare('SELECT deleted_at FROM projects WHERE id = ?').get('legacy').deleted_at, null);
 assert.deepEqual({ ...sqlite.prepare('SELECT project_id, micros FROM model_attempts WHERE id = ?').get('legacy-usage') },
   { project_id: null, micros: 15 });
-const execute = Symbol('execute statement in a transaction');
-const DB = { prepare(sql) {
-  const query = sqlite.prepare(sql);
-  return { bind(...values) {
-    return { async first() { return query.get(...values) ?? null; },
-      async all() { return { results: query.all(...values) }; },
-      async run() { return query.run(...values); }, [execute]: () => query.run(...values) };
-  } };
-}, async batch(statements) {
-  sqlite.exec('BEGIN');
-  try {
-    const result = statements.map((statement) => statement[execute]());
-    sqlite.exec('COMMIT');
-    return result;
-  } catch (error) {
-    sqlite.exec('ROLLBACK');
-    throw error;
-  }
-} };
-const env = { DB };
+const env = { DB: sqliteD1(sqlite) };
 const origin = 'https://workbench.example';
 const ctx = { waitUntil(task) { void task; } };
 const request = (path, { method = 'GET', cookie, payload, requestOrigin = origin, signal } = {}) => site.fetch(
