@@ -1,5 +1,7 @@
 const projectFiles = new Set(['index.html', 'style.css', 'app.js']);
 const referenceAttributes = new Set(['src', 'href', 'xlink:href', 'poster', 'background', 'action', 'formaction']);
+const tags = /<!--[\s\S]*?(?:-->|$)|<[a-z][\w:-]*(?:[^"'<>]|"[^"]*"|'[^']*')*>/gi;
+const attributes = /\s+([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g;
 
 function describeReference(value, where, allowImage) {
   const target = value.trim();
@@ -29,10 +31,8 @@ function checkCss(css, where) {
 }
 
 export function findInvalidFileReference(html, css) {
-  const tags = /<!--[\s\S]*?(?:-->|$)|<[a-z][\w:-]*(?:[^"'<>]|"[^"]*"|'[^']*')*>/gi;
   for (const [tag] of html.matchAll(tags)) {
     if (tag.startsWith('<!--')) continue;
-    const attributes = /\s+([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g;
     for (const [, attr, quoted, single, bare] of tag.matchAll(attributes)) {
       const name = attr.toLowerCase();
       const value = quoted ?? single ?? bare ?? '';
@@ -47,4 +47,15 @@ export function findInvalidFileReference(html, css) {
     }
   }
   return checkCss(css, 'style.css');
+}
+
+export function needsInteractionScript(html) {
+  for (const [tag] of html.matchAll(tags)) {
+    if (/^<canvas(?:\s|\/?>)/i.test(tag)) return true;
+    if (!/^<button(?:\s|\/?>)/i.test(tag)) continue;
+    const args = new Map(Array.from(tag.matchAll(attributes), ([, name, double, single, bare]) =>
+      [name.toLowerCase(), double ?? single ?? bare ?? '']));
+    if (!args.has('disabled') && !args.has('popovertarget') && !args.has('commandfor') && args.get('type')?.toLowerCase() !== 'reset') return true;
+  }
+  return false;
 }

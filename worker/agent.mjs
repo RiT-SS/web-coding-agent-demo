@@ -1,6 +1,6 @@
 import { parse } from 'acorn';
 import { askModel, defaultOutputTokens, retryOutputTokens } from './model.mjs';
-import { findInvalidFileReference } from './references.mjs';
+import { findInvalidFileReference, needsInteractionScript } from './references.mjs';
 import { HttpError } from './store.mjs';
 import { imageCredits, importImage, referencedImageIds, searchImages } from './images.mjs';
 
@@ -46,12 +46,22 @@ function checkProject(project) {
   }
   const referenceError = findInvalidFileReference(project['index.html'], project['style.css']);
   if (referenceError) return { error: referenceError };
+  const scriptError = checkProjectScript(project);
+  return scriptError ? { error: scriptError } : { ok: true };
+}
+
+export function checkProjectScript(project) {
+  let program;
   try {
-    parse(project['app.js'], { ecmaVersion: 'latest', sourceType: 'script' });
+    program = parse(project['app.js'] ?? '', { ecmaVersion: 'latest', sourceType: 'script' });
   } catch (error) {
-    return { error: `app.js 语法错误：${error.message}` };
+    return `app.js 语法错误：${error.message}`;
   }
-  return { ok: true };
+  const executable = program.body.some((statement) => statement.type !== 'EmptyStatement' && !statement.directive);
+  if (!executable && needsInteractionScript(project['index.html'] ?? '')) {
+    return 'app.js 缺少交互逻辑。请为页面按钮或游戏画布实现事件处理和实际功能。';
+  }
+  return null;
 }
 
 export async function runAgent({ env, owner, projectId, prompt, currentFiles, signal, emit }) {

@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import site from '../dist/server/index.js';
 import { findInvalidFileReference } from '../worker/references.mjs';
+import { checkProjectScript } from '../worker/agent.mjs';
 
 assert.match(findInvalidFileReference('<img src="./missing.png">', ''), /未提供的本地文件.*missing\.png/);
 assert.match(findInvalidFileReference('<a href="another.html">打开</a>', ''), /another\.html/);
@@ -11,6 +12,9 @@ assert.match(findInvalidFileReference('<main></main>', '@import "./extra.css";')
 assert.equal(findInvalidFileReference('<!-- <img src="x.png"> --><a href="#result">跳转</a>', '.note::before {content:"url(x.png)"}'), null);
 assert.equal(findInvalidFileReference('<img src="data:image/png;base64,AA==">', ''), null);
 assert.equal(findInvalidFileReference('<img src="asset:wm-123">', '.tile { background: url(asset:wm-123) }'), null);
+assert.match(checkProjectScript({ 'index.html': '<canvas></canvas><button id="start">开始</button>',
+  'app.js': '/* no game code */ "use strict"; ;' }), /缺少交互逻辑/);
+assert.equal(checkProjectScript({ 'index.html': '<!-- <button>ignored</button> --><button popovertarget="menu">菜单</button><div popover id="menu">内容</div>', 'app.js': '' }), null);
 
 const sqlite = new DatabaseSync(':memory:');
 sqlite.exec(readFileSync('drizzle/0000_workspace.sql', 'utf8'));
@@ -118,7 +122,15 @@ globalThis.fetch = async (url, options) => {
   let finishReason = 'tool_calls';
   const read = (name) => ({ name: 'read_file', arguments: JSON.stringify({ name }) });
   const write = (name, content) => ({ name: 'write_file', arguments: JSON.stringify({ name, content }) });
-  if (prompt.includes('测试在线素材')) {
+  if (prompt.includes('测试缺少交互脚本')) {
+    if (step === 0) action = write('index.html', '<main><button id="start">开始</button><p id="status">准备就绪</p></main>');
+    if (step === 1) action = write('style.css', 'main { padding: 1rem }');
+    if (step === 2) action = write('app.js', '');
+    if (step === 4) {
+      assert.match(JSON.parse(results.at(-1).content).error, /app.js 缺少交互逻辑/);
+      action = write('app.js', 'document.getElementById("start").addEventListener("click", () => { document.getElementById("status").textContent = "已开始"; });');
+    }
+  } else if (prompt.includes('测试在线素材')) {
     if (step === 0) action = { name: 'find_images', arguments: '{"queries":["wooden crate"]}' };
     if (step === 1) {
       assert.deepEqual(JSON.parse(results.at(-1).content).groups[0].images.map(({ id }) => id), ['wm-123']);
@@ -310,8 +322,20 @@ try {
   assert.deepEqual(visualProject.images, imageCandidate.images);
   assert.deepEqual(visualVersion.images, imageCandidate.images);
   assert.equal(imageDownloads, 1);
+
+  const interactive = await generateNew('测试缺少交互脚本');
+  assert.match(interactive.events.find(({ name, error }) => name === 'check_project' && error).error, /缺少交互逻辑/);
+  const repaired = interactive.events.at(-1);
+  assert.equal(repaired.type, 'candidate');
+  assert.match(repaired.files['app.js'], /addEventListener\("click"/);
+  const oldFiles = { ...repaired.files, 'app.js': '' };
+  sqlite.prepare('UPDATE projects SET files = ?, pending_preview = NULL, lock_id = NULL, lock_until = 0 WHERE id = ?')
+    .run(JSON.stringify(oldFiles), interactive.fresh.id);
+  const legacyGame = await (await request('/api/projects/' + interactive.fresh.id, { cookie })).json();
+  assert.match(legacyGame.previewIssue, /app.js 缺少交互逻辑/);
+  assert.equal(legacyGame.files['app.js'], '');
 } finally {
   globalThis.fetch = nativeFetch;
   sqlite.close();
 }
-console.log('Verified image search, import, credit, version persistence, long-file retry and monetary limits. No paid calls.');
+console.log('Verified interactive script validation and recovery, saved previews, image import, long-file retry and monetary limits. No paid calls.');

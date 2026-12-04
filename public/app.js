@@ -164,17 +164,18 @@ function makePreview(projectFiles, images = []) {
   return { element, token, credits: makeImageCredits(images) };
 }
 
-function showPreview(next) {
+function showPreview(next, issue) {
   frame?.remove();
   imageCredits?.remove();
   frame = next?.element;
   imageCredits = next?.credits;
   previewToken = next?.token;
-  lastPreviewFailed = false;
+  lastPreviewFailed = Boolean(issue);
   elements['preview-empty'].hidden = Boolean(frame);
   elements['fit-preview'].hidden = !frame || elements.preview.hidden;
-  elements['preview-error'].hidden = true;
-  elements['preview-error'].textContent = '';
+  elements['preview-error'].hidden = !issue;
+  elements['preview-error'].textContent = issue ?? '';
+  if (issue) elements['build-status'].textContent = '预览待修复';
   if (frame) {
     frame.classList.remove('preview-candidate');
     frame.removeAttribute('aria-hidden');
@@ -403,7 +404,7 @@ async function loadVersion() {
     elements['version-preview'].append(preview.element);
     if (preview.credits) elements['version-preview'].append(preview.credits);
     loadedVersion = version;
-    elements['version-status'].textContent = version.current ? '这是当前保存的版本。' : '这是历史预览，可以恢复为当前版本。';
+    elements['version-status'].textContent = saved.previewIssue ?? (version.current ? '这是当前保存的版本。' : '这是历史预览，可以恢复为当前版本。');
     elements['restore-version'].disabled = building || version.current;
   } catch (error) {
     if (request === versionRequest) elements['version-status'].textContent = error.message;
@@ -488,7 +489,7 @@ function showProject(project) {
     }
   }
   elements['build-status'].textContent = Object.keys(files).length ? '已保存' : '';
-  showPreview(files['index.html'] ? makePreview(files, project?.images) : null);
+  showPreview(files['index.html'] ? makePreview(files, project?.images) : null, project?.previewIssue);
   renderCode();
   showView('preview');
   void refreshBudget();

@@ -1,6 +1,6 @@
 import { assets } from 'site:assets';
 import example from './example.json';
-import { runAgent } from './agent.mjs';
+import { checkProjectScript, runAgent } from './agent.mjs';
 import { describeChanges } from './changes.mjs';
 import { withImages } from './images.mjs';
 import { projectUsage } from './model.mjs';
@@ -16,6 +16,12 @@ const encoder = new TextEncoder();
 
 function json(data, status = 200) {
   return Response.json(data, { status, headers: { 'Cache-Control': 'no-store' } });
+}
+
+async function savedPreview(db, id, project) {
+  const preview = await withImages(db, id, project);
+  const previewIssue = project.files['index.html'] ? checkProjectScript(project.files) : null;
+  return previewIssue ? { ...preview, previewIssue } : preview;
 }
 
 function readOwner(request) {
@@ -127,12 +133,12 @@ async function routes(request, env, ctx, url, owner) {
   const match = /^\/api\/projects\/([^/]+)(?:\/(.*))?$/.exec(path);
   if (match && idPattern.test(match[1])) {
     const [, id, action] = match;
-    if (!action && method === 'GET') return json(await withImages(env.DB, id, await getProject(env.DB, owner, id)));
+    if (!action && method === 'GET') return json(await savedPreview(env.DB, id, await getProject(env.DB, owner, id)));
     if (!action && method === 'DELETE') {
       await deleteProject(env.DB, owner, id);
       return json({ deleted: true });
     }
-    if (action === 'restore' && method === 'POST') return json(await withImages(env.DB, id, await restoreProject(env.DB, owner, id)));
+    if (action === 'restore' && method === 'POST') return json(await savedPreview(env.DB, id, await restoreProject(env.DB, owner, id)));
     if (action === 'budget' && method === 'GET') {
       await getProject(env.DB, owner, id);
       return json(await projectUsage(env, id));
@@ -140,10 +146,10 @@ async function routes(request, env, ctx, url, owner) {
     if (action === 'versions' && method === 'GET') return json(await listVersions(env.DB, owner, id));
     const version = /^versions\/(\d{1,9})(\/restore)?$/.exec(action ?? '');
     if (version && !version[2] && method === 'GET') {
-      return json(await withImages(env.DB, id, await getVersion(env.DB, owner, id, Number(version[1]))));
+      return json(await savedPreview(env.DB, id, await getVersion(env.DB, owner, id, Number(version[1]))));
     }
     if (version?.[2] && method === 'POST') {
-      return json(await withImages(env.DB, id, await restoreVersion(env.DB, owner, id, Number(version[1]))));
+      return json(await savedPreview(env.DB, id, await restoreVersion(env.DB, owner, id, Number(version[1]))));
     }
     if (action === 'preview-result' && method === 'POST') {
       const data = await readJson(request);
