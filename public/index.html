@@ -14,6 +14,7 @@
       <label for="project-list" class="visually-hidden">打开项目</label>
       <select id="project-list" aria-label="打开项目" disabled></select>
       <button id="new-project" class="secondary" type="button" disabled>新建项目</button>
+      <button id="delete-project" class="secondary delete-project" type="button" disabled>删除项目</button>
     </div>
   </header>
   <main class="workspace">
@@ -58,5 +59,19 @@
       </div>
     </section>
   </main>
+  <dialog id="delete-dialog" aria-labelledby="delete-title" aria-describedby="delete-description">
+    <form method="dialog">
+      <h2 id="delete-title">删除此项目？</h2>
+      <p id="delete-description"></p>
+      <div class="dialog-actions">
+        <button type="submit" value="cancel" autofocus>取消</button>
+        <button class="confirm-delete" type="submit" value="delete">删除项目</button>
+      </div>
+    </form>
+  </dialog>
+  <div id="project-feedback" class="project-feedback" role="status" hidden>
+    <span id="project-feedback-text"></span>
+    <button id="undo-delete" type="button">撤销删除</button>
+  </div>
 </body>
 </html>

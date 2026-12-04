@@ -2,6 +2,7 @@ const elements = Object.fromEntries([
   'timeline', 'intro', 'model-status', 'compose', 'prompt', 'submit', 'new-project',
   'show-preview', 'show-code', 'preview', 'preview-empty', 'preview-error', 'editor',
   'file-list', 'file-source', 'build-status', 'project-list', 'open-example',
+  'delete-project', 'delete-dialog', 'delete-description', 'project-feedback', 'project-feedback-text', 'undo-delete',
 ].map((id) => [id, document.getElementById(id)]));
 
 const fileNames = ['index.html', 'style.css', 'app.js'];
@@ -15,6 +16,7 @@ let lastPreviewFailed = false;
 let activeProjectId = null;
 let modelConfigured = false;
 let trace;
+let undoProjectId = null;
 
 function addMessage(text, kind = '') {
   elements.intro.hidden = true;
@@ -172,10 +174,12 @@ function setBusy(busy) {
   building = busy;
   elements.submit.textContent = frame ? '继续修改' : '生成网页';
   elements.prompt.placeholder = frame ? '例如，加一个按人数分摊的选项…' : '例如，做一个能按人数分摊的费用计算器…';
-  elements.submit.disabled = busy || !activeProjectId || !modelConfigured;
+  elements.submit.disabled = busy || !modelConfigured;
   elements['new-project'].disabled = busy;
   elements['open-example'].disabled = busy;
-  elements['project-list'].disabled = busy || !activeProjectId;
+  elements['project-list'].disabled = busy || !elements['project-list'].options.length;
+  elements['delete-project'].disabled = busy || !activeProjectId;
+  elements['undo-delete'].disabled = busy;
 }
 
 async function requestProject(path = '', method = 'GET') {
@@ -186,25 +190,24 @@ async function requestProject(path = '', method = 'GET') {
 }
 
 function showProject(project) {
-  activeProjectId = project.id;
-  let option = Array.from(elements['project-list'].options).find(({ value }) => value === project.id);
-  if (!option) {
-    option = new Option(project.title, project.id);
-    elements['project-list'].prepend(option);
+  activeProjectId = project?.id ?? null;
+  if (project && !Array.from(elements['project-list'].options).some(({ value }) => value === project.id)) {
+    elements['project-list'].prepend(new Option(project.title, project.id));
   }
-  elements['project-list'].value = project.id;
-  history.replaceState(null, '', '#' + project.id);
-  files = project.files;
+  elements['project-list'].value = activeProjectId ?? '';
+  history.replaceState(null, '', activeProjectId ? '#' + activeProjectId : location.pathname + location.search);
+  files = project?.files ?? {};
+  const turns = project?.turns ?? [];
   activeFile = fileNames[0];
   elements.timeline.replaceChildren(elements.intro);
   elements.intro.hidden = false;
   elements.prompt.value = '';
   trace = undefined;
   let hadPreview = false;
-  if (Object.keys(files).length && !project.turns.length) {
+  if (Object.keys(files).length && !turns.length) {
     addMessage('试试调整计算器的原价、折扣或人数。');
   }
-  for (const turn of project.turns) {
+  for (const turn of turns) {
     trace = undefined;
     addMessage(turn.prompt, 'user');
     turn.events.forEach(addToolEvent);
@@ -238,9 +241,47 @@ async function initializeProjects() {
     const projects = await requestProject();
     elements['project-list'].replaceChildren(...projects.map(({ id, title }) => new Option(title, id)));
     const requested = projects.find(({ id }) => '#' + id === location.hash) ?? projects[0];
-    showProject(requested ? await requestProject('/' + requested.id) : await requestProject('', 'POST'));
+    showProject(requested ? await requestProject('/' + requested.id) : null);
   } catch (error) {
     addMessage(error.message, 'error');
+  } finally {
+    setBusy(false);
+  }
+}
+
+function showProjectFeedback(message, deletedId = null) {
+  undoProjectId = deletedId;
+  elements['project-feedback-text'].textContent = message;
+  elements['undo-delete'].hidden = !deletedId;
+  elements['project-feedback'].hidden = false;
+}
+
+async function deleteActiveProject() {
+  const id = activeProjectId;
+  if (building || !id) return;
+  setBusy(true);
+  try {
+    await requestProject('/' + id, 'DELETE');
+    elements['project-list'].selectedOptions[0]?.remove();
+    showProject(null);
+    showProjectFeedback('项目已删除。', id);
+    const next = elements['project-list'].options[0]?.value;
+    if (next) showProject(await requestProject('/' + next));
+  } catch (error) {
+    showProjectFeedback(error.message, undoProjectId);
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function undoDelete() {
+  if (building || !undoProjectId) return;
+  setBusy(true);
+  try {
+    showProject(await requestProject('/' + undoProjectId + '/restore', 'POST'));
+    showProjectFeedback('项目已恢复。');
+  } catch (error) {
+    showProjectFeedback(error.message, undoProjectId);
   } finally {
     setBusy(false);
   }
@@ -249,14 +290,15 @@ async function initializeProjects() {
 elements.compose.addEventListener('submit', async (event) => {
   event.preventDefault();
   const prompt = elements.prompt.value.trim();
-  if (building || !prompt || !activeProjectId || !modelConfigured) return;
+  if (building || !prompt || !modelConfigured) return;
   setBusy(true);
-  elements.prompt.value = '';
-  trace = undefined;
-  elements['build-status'].textContent = frame ? '正在修改网页…' : '正在生成网页…';
-  addMessage(prompt, 'user');
   let failed = false;
   try {
+    if (!activeProjectId) showProject(await requestProject('', 'POST'));
+    elements.prompt.value = '';
+    trace = undefined;
+    elements['build-status'].textContent = frame ? '正在修改网页…' : '正在生成网页…';
+    addMessage(prompt, 'user');
     const response = await fetch('/api/generate', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ prompt, projectId: activeProjectId }),
@@ -290,6 +332,18 @@ elements['show-preview'].addEventListener('click', () => showView('preview'));
 elements['show-code'].addEventListener('click', () => showView('code'));
 elements['new-project'].addEventListener('click', () => void selectProject('', 'POST'));
 elements['open-example'].addEventListener('click', () => void selectProject('?example=quote', 'POST'));
+elements['delete-project'].addEventListener('click', () => {
+  const title = elements['project-list'].selectedOptions[0]?.textContent;
+  if (!title) return;
+  elements['delete-description'].textContent = '「' + title + '」将从项目列表移除。你可以在当前页面撤销。';
+  const dialog = elements['delete-dialog'];
+  dialog.returnValue = '';
+  dialog.showModal();
+});
+elements['delete-dialog'].addEventListener('close', () => {
+  if (elements['delete-dialog'].returnValue === 'delete') void deleteActiveProject();
+});
+elements['undo-delete'].addEventListener('click', () => void undoDelete());
 elements['project-list'].addEventListener('change', () => {
   void selectProject('/' + elements['project-list'].value, 'GET');
 });
@@ -297,7 +351,7 @@ elements['project-list'].addEventListener('change', () => {
 void initializeProjects();
 fetch('/api/status').then((response) => response.json()).then(({ configured }) => {
   modelConfigured = configured;
-  elements.submit.disabled = building || !activeProjectId || !configured;
+  elements.submit.disabled = building || !configured;
   elements['model-status'].textContent = configured ? '' : '在线生成暂不可用';
 }).catch(() => {
   elements['model-status'].textContent = '服务未连接';

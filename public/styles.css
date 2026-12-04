@@ -29,6 +29,8 @@ h2 { font-size: 15px; }
 .secondary { padding: 8px 13px; color: inherit; background: transparent; border: 1px solid #779087; border-radius: 8px; font-size: 14px; }
 .secondary { white-space: nowrap; }
 .secondary:hover { background: #26443b; }
+.delete-project { color: #ffdcd7; border-color: #a87976; }
+.delete-project:hover { background: #4b2d2c; }
 .workspace { display: grid; grid-template-columns: minmax(295px, .75fr) minmax(420px, 1.55fr); gap: 16px; padding: 18px clamp(16px, 3vw, 42px); height: calc(100dvh - 70px); }
 .panel { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
 .panel-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 55px; padding: 0 16px; border-bottom: 1px solid var(--line); }
@@ -65,11 +67,24 @@ pre { margin: 0; padding: 16px; overflow: auto; color: #1e3c31; font: 13px/1.65 
 .message.error, .runtime-error { border-color: #b44d3d; background: #fff1ee; color: #812f24; }
 .runtime-error { padding: 10px 16px; font-size: 14px; overflow-wrap: anywhere; }
 .visually-hidden { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+#delete-dialog { width: min(25rem, calc(100% - 2rem)); padding: 1.2rem; border: 1px solid var(--line); border-radius: 12px; color: var(--ink); }
+#delete-dialog::backdrop { background: #17231f80; }
+#delete-dialog h2 { font-size: 18px; }
+#delete-description { margin-top: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
+.dialog-actions button { padding: 7px 13px; border: 1px solid var(--line); background: white; border-radius: 7px; }
+.dialog-actions .confirm-delete { border-color: #943832; background: #943832; color: white; }
+.project-feedback { position: fixed; z-index: 1; inset: auto 16px 16px; width: fit-content; max-width: calc(100% - 32px); margin: auto; display: flex; align-items: center; gap: 12px; padding: 10px 13px; border-radius: 8px; background: #162a26; color: #f3f8f7; }
+.project-feedback button { flex-shrink: 0; border: 0; background: transparent; color: #bdebd5; text-decoration: underline; }
 @media (max-width: 760px) {
   .workspace { grid-template-columns: minmax(0, 1fr); height: auto; }
   .chat { min-height: 435px; max-height: 68dvh; }
   .artifact { min-height: 550px; }
   .editor { grid-template-columns: 110px minmax(0, 1fr); }
+}
+@media (max-width: 470px) {
+  .topbar { flex-wrap: wrap; gap: 10px; padding-block: 10px; }
+  .project-actions { flex-wrap: wrap; }
 }
 @media (max-width: 380px) {
   .brand-mark { display: none; }

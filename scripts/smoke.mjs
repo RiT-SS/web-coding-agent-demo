@@ -13,6 +13,9 @@ assert.equal(findInvalidFileReference('<img src="data:image/png;base64,AA==">', 
 
 const sqlite = new DatabaseSync(':memory:');
 sqlite.exec(readFileSync('drizzle/0000_workspace.sql', 'utf8'));
+sqlite.prepare('INSERT INTO projects (id, owner, updated_at) VALUES (?, ?, ?)').run('legacy', 'existing-visitor', 1);
+sqlite.exec(readFileSync('drizzle/0001_project_deletion.sql', 'utf8'));
+assert.equal(sqlite.prepare('SELECT deleted_at FROM projects WHERE id = ?').get('legacy').deleted_at, null);
 const DB = { prepare(sql) {
   const query = sqlite.prepare(sql);
   return { bind(...values) {
@@ -28,7 +31,7 @@ const request = (path, { method = 'GET', cookie, payload, requestOrigin = origin
   new Request(origin + path, {
     method,
     headers: {
-      ...(method === 'POST' ? { Origin: requestOrigin } : {}),
+      ...(method !== 'GET' ? { Origin: requestOrigin } : {}),
       ...(cookie ? { Cookie: cookie } : {}),
       ...(payload ? { 'Content-Type': 'application/json' } : {}),
     },
@@ -41,6 +44,7 @@ const markup = await home.text();
 assert.match(markup, /Atoms Demo/);
 assert.match(markup, /打开计算器示例/);
 assert.match(markup, />生成网页<\/button>/);
+assert.match(markup, /撤销删除/);
 assert.equal((await (await request('/api/status')).json()).configured, false);
 const firstResponse = await request('/api/projects', { method: 'POST' });
 const cookie = firstResponse.headers.get('Set-Cookie').split(';')[0];
@@ -101,8 +105,27 @@ try {
   assert.match(await capped.text(), /生成额度已用完/);
   assert.equal(calls, 10);
   assert.equal((await request('/api/projects/' + example.id, { cookie })).status, 200);
+
+  const route = '/api/projects/' + project.id;
+  assert.equal((await request(route, { method: 'DELETE' })).status, 404);
+  assert.equal((await request(route, { method: 'DELETE', cookie, requestOrigin: 'https://other.example' })).status, 403);
+  sqlite.prepare('UPDATE projects SET lock_until = ? WHERE id = ?').run(Date.now() + 5000, project.id);
+  assert.equal((await request(route, { method: 'DELETE', cookie })).status, 409);
+  sqlite.prepare('UPDATE projects SET lock_until = 0 WHERE id = ?').run(project.id);
+  assert.equal((await request(route, { method: 'DELETE', cookie })).status, 200);
+  assert.equal((await request(route, { method: 'DELETE', cookie })).status, 200);
+  assert.equal((await request(route, { cookie })).status, 404);
+  const projects = await (await request('/api/projects', { cookie })).json();
+  assert.ok(projects.every(({ id }) => id !== project.id));
+  assert.equal((await request('/api/generate', { method: 'POST', cookie, payload })).status, 404);
+  assert.equal(calls, 10);
+  assert.equal((await request(route + '/restore', { method: 'POST' })).status, 404);
+  const recovered = await (await request(route + '/restore', { method: 'POST', cookie })).json();
+  assert.deepEqual(recovered.files, fixtureFiles);
+  assert.equal(recovered.turns.length, 3);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM project_versions').get().count, 1);
 } finally {
   globalThis.fetch = nativeFetch;
   sqlite.close();
 }
-console.log('Verified references, tool feedback and single repair, preservation after failure, anonymous sessions, version commits, build locking and spend guard. No paid calls.');
+console.log('Verified file checks, anonymous sessions, build limits, project deletion, undo, and preservation of projects created before migration. No paid calls.');

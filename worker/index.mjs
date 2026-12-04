@@ -1,7 +1,7 @@
 import { assets } from 'site:assets';
 import example from './example.json';
 import { runAgent } from './agent.mjs';
-import { claimProject, createProject, getProject, HttpError, listProjects, recordTurn } from './store.mjs';
+import { claimProject, createProject, deleteProject, getProject, HttpError, listProjects, recordTurn, restoreProject } from './store.mjs';
 
 const maxPromptLength = 2500;
 const maxRequestBytes = 12_000;
@@ -83,7 +83,7 @@ async function routes(request, env, ctx, url, owner) {
   if (method === 'GET' && path === '/api/status') return json({ configured: Boolean(env.OPENAI_API_KEY) });
   if (!path.startsWith('/api/')) return json({ error: '页面不存在。' }, 404);
   if (!env.DB) throw new HttpError(503, '项目存储暂不可用。');
-  if (method === 'POST' && (request.headers.get('origin') !== url.origin ||
+  if ((method === 'POST' || method === 'DELETE') && (request.headers.get('origin') !== url.origin ||
       request.headers.get('sec-fetch-site') === 'cross-site')) {
     throw new HttpError(403, '请求必须从同一网站发起。');
   }
@@ -92,8 +92,16 @@ async function routes(request, env, ctx, url, owner) {
     if (method === 'POST') return json(await createProject(env.DB, owner,
       url.searchParams.get('example') === 'quote' ? example : null), 201);
   }
-  const match = /^\/api\/projects\/([^/]+)$/.exec(path);
-  if (method === 'GET' && match && idPattern.test(match[1])) return json(await getProject(env.DB, owner, match[1]));
+  const match = /^\/api\/projects\/([^/]+)(\/restore)?$/.exec(path);
+  if (match && idPattern.test(match[1])) {
+    const [, id, restore] = match;
+    if (!restore && method === 'GET') return json(await getProject(env.DB, owner, id));
+    if (!restore && method === 'DELETE') {
+      await deleteProject(env.DB, owner, id);
+      return json({ deleted: true });
+    }
+    if (restore && method === 'POST') return json(await restoreProject(env.DB, owner, id));
+  }
   if (method === 'POST' && path === '/api/generate') {
     if (!env.OPENAI_API_KEY) throw new HttpError(503, '在线生成暂不可用，可以先打开预置示例。');
     const { prompt, projectId } = await readPrompt(request);
