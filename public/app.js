@@ -14,7 +14,7 @@ let activeFile = fileNames[0];
 let frame;
 let imageCredits;
 let previewToken;
-let fitPreviewMode = 'auto';
+let fitPreviewMode = 'fit';
 let previewFit = { scale: 1, fits: true };
 let pendingPreview;
 let building = false;
@@ -146,17 +146,17 @@ function makeImageCredits(images) {
 
 function showFitAction() {
   const action = elements['fit-preview'];
-  const canRestore = fitPreviewMode === 'fit' || previewFit.scale < 1;
-  action.textContent = canRestore ? '原始尺寸' : '适应窗口';
-  action.toggleAttribute('data-fitted', canRestore);
+  const fitted = fitPreviewMode === 'fit';
+  action.textContent = fitted ? '适应窗口' : '原始尺寸';
+  action.toggleAttribute('data-fitted', fitted);
   const percent = Math.round(previewFit.scale * 100);
-  action.title = canRestore
-    ? (previewFit.fits ? `当前预览 ${percent}%，点击恢复原始尺寸` : '画面仍需滚动，点击恢复原始尺寸')
-    : '将整个页面缩放到预览区';
+  action.title = fitted
+    ? `当前为适应窗口（${percent}%${previewFit.fits ? '' : '，仍需滚动'}），点击切换到原始尺寸`
+    : '当前为原始尺寸，点击切换到适应窗口';
 }
 
 function sendFitMode() {
-  frame?.contentWindow.postMessage({ preview: previewToken, fitMode: fitPreviewMode }, '*');
+  frame?.contentWindow?.postMessage({ preview: previewToken, fitMode: fitPreviewMode }, '*');
 }
 
 function fitSandboxToViewport(token, mode) {
@@ -186,11 +186,10 @@ function fitSandboxToViewport(token, mode) {
       return;
     }
 
-    const minimumZoom = mode === 'auto' ? 0.55 : 0.01;
     let zoom = 1;
     for (let attempt = 0; attempt < 6; attempt += 1) {
       const ratio = Math.min((innerWidth - 2) / root.scrollWidth, (innerHeight - 2) / root.scrollHeight);
-      const target = Math.max(minimumZoom, zoom * ratio);
+      const target = Math.max(0.01, zoom * ratio);
       if (zoom - target < 0.001) break;
       zoom = target;
       layout.textContent = `html { zoom: ${zoom} !important; }`;
@@ -199,12 +198,7 @@ function fitSandboxToViewport(token, mode) {
         return;
       }
     }
-    if (mode === 'fit' && zoom < 1) {
-      report(zoom, false);
-      return;
-    }
-    layout.textContent = '';
-    report(1, false);
+    report(zoom, false);
   }
 
   function scheduleFit() {
@@ -214,7 +208,7 @@ function fitSandboxToViewport(token, mode) {
   }
 
   addEventListener('message', (event) => {
-    if (event.source !== parent || event.data?.preview !== token || !['auto', 'fit', 'original'].includes(event.data.fitMode)) return;
+    if (event.source !== parent || event.data?.preview !== token || !['fit', 'original'].includes(event.data.fitMode)) return;
     mode = event.data.fitMode;
     previous = '';
     scheduleFit();
@@ -587,7 +581,7 @@ function showProject(project) {
   loadedVersion = null;
   elements['version-preview'].replaceChildren();
   elements['project-budget'].textContent = '';
-  if (activeProjectId !== (project?.id ?? null)) fitPreviewMode = 'auto';
+  if (activeProjectId !== (project?.id ?? null)) fitPreviewMode = 'fit';
   activeProjectId = project?.id ?? null;
   if (project && !Array.from(elements['project-list'].options).some(({ value }) => value === project.id)) {
     elements['project-list'].prepend(new Option(project.title, project.id));
@@ -788,7 +782,7 @@ elements.intro.querySelectorAll('[data-prompt]').forEach((button) => {
 elements['show-preview'].addEventListener('click', () => showView('preview'));
 elements['fit-preview'].addEventListener('click', () => {
   if (!frame) return;
-  fitPreviewMode = fitPreviewMode === 'fit' || previewFit.scale < 1 ? 'original' : 'fit';
+  fitPreviewMode = fitPreviewMode === 'fit' ? 'original' : 'fit';
   previewFit = { scale: 1, fits: false };
   showFitAction();
   sendFitMode();
