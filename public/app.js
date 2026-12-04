@@ -14,7 +14,8 @@ let activeFile = fileNames[0];
 let frame;
 let imageCredits;
 let previewToken;
-let fitPreview = true;
+let fitPreviewMode = 'auto';
+let previewFit = { scale: 1, fits: true };
 let pendingPreview;
 let building = false;
 let activeBuild;
@@ -87,29 +88,67 @@ function makeImageCredits(images) {
   return details;
 }
 
-function fitSandboxToViewport(token, enabled) {
+function showFitAction() {
+  const action = elements['fit-preview'];
+  const canRestore = fitPreviewMode === 'fit' || previewFit.scale < 1;
+  action.textContent = canRestore ? '原始尺寸' : '适应窗口';
+  action.toggleAttribute('data-fitted', canRestore);
+  const percent = Math.round(previewFit.scale * 100);
+  action.title = canRestore
+    ? (previewFit.fits ? `当前预览 ${percent}%，点击恢复原始尺寸` : '画面仍需滚动，点击恢复原始尺寸')
+    : '将整个页面缩放到预览区';
+}
+
+function sendFitMode() {
+  frame?.contentWindow.postMessage({ preview: previewToken, fitMode: fitPreviewMode }, '*');
+}
+
+function fitSandboxToViewport(token, mode) {
   const root = document.documentElement;
   const layout = document.createElement('style');
   document.head.append(layout);
-  const minimumZoom = 0.55;
   let scheduled = false;
+  let previous = '';
+
+  function report(scale, fits) {
+    const fingerprint = `${mode}:${scale}:${fits}`;
+    if (fingerprint === previous) return;
+    previous = fingerprint;
+    parent.postMessage({ preview: token, kind: 'fit', mode, scale, fits }, '*');
+  }
+
+  function fits() {
+    return root.scrollWidth <= innerWidth && root.scrollHeight <= innerHeight;
+  }
 
   function adapt() {
     scheduled = false;
     layout.textContent = '';
-    if (!enabled || !innerWidth || !innerHeight || !CSS.supports('zoom', '0.8')) return;
+    if (!innerWidth || !innerHeight) return;
+    if (mode === 'original' || fits() || !CSS.supports('zoom', '0.8')) {
+      report(1, fits());
+      return;
+    }
 
+    const minimumZoom = mode === 'auto' ? 0.55 : 0.01;
     let zoom = 1;
-    for (let attempt = 0; attempt < 4; attempt += 1) {
-      const width = root.scrollWidth;
-      const height = root.scrollHeight;
-      if (width <= innerWidth && height <= innerHeight) return;
-      zoom *= Math.min((innerWidth - 2) / width, (innerHeight - 2) / height);
-      if (zoom < minimumZoom) break;
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      const ratio = Math.min((innerWidth - 2) / root.scrollWidth, (innerHeight - 2) / root.scrollHeight);
+      const target = Math.max(minimumZoom, zoom * ratio);
+      if (zoom - target < 0.001) break;
+      zoom = target;
       layout.textContent = `html { zoom: ${zoom} !important; }`;
-      if (root.scrollWidth <= innerWidth && root.scrollHeight <= innerHeight) return;
+      if (fits()) {
+        report(zoom, true);
+        return;
+      }
+    }
+    if (mode === 'fit' && zoom < 1) {
+      report(zoom, false);
+      return;
     }
     layout.textContent = '';
+    report(1, false);
   }
 
   function scheduleFit() {
@@ -119,8 +158,9 @@ function fitSandboxToViewport(token, enabled) {
   }
 
   addEventListener('message', (event) => {
-    if (event.source !== parent || event.data?.preview !== token || typeof event.data.fit !== 'boolean') return;
-    enabled = event.data.fit;
+    if (event.source !== parent || event.data?.preview !== token || !['auto', 'fit', 'original'].includes(event.data.fitMode)) return;
+    mode = event.data.fitMode;
+    previous = '';
     scheduleFit();
   });
   addEventListener('resize', scheduleFit);
@@ -134,7 +174,7 @@ function makePreview(projectFiles, images = []) {
   const token = crypto.randomUUID();
   const nonce = crypto.randomUUID();
   const imageData = Object.fromEntries(images.map(({ id, dataUrl }) => [id, dataUrl]));
-  const payload = JSON.stringify({ files: projectFiles, images: imageData, token, fit: fitPreview }).replaceAll('<', '\\u003c');
+  const payload = JSON.stringify({ files: projectFiles, images: imageData, token, fitMode: fitPreviewMode }).replaceAll('<', '\\u003c');
   const bootstrap = [
     'const project = ' + payload + ';',
     'const source = (name) => project.files[name].replace(/asset:(wm-[1-9][0-9]{0,14})(?![\\w-])/g, (ref, id) => project.images[id] || ref);',
@@ -149,7 +189,7 @@ function makePreview(projectFiles, images = []) {
     'script.nonce = document.currentScript.nonce;',
     'script.textContent = source("app.js");',
     'document.body.append(script);',
-    `(${fitSandboxToViewport.toString()})(project.token, project.fit);`,
+    `(${fitSandboxToViewport.toString()})(project.token, project.fitMode);`,
     'report("ready", "");',
   ].join('\n');
   const policy = "default-src 'none'; script-src 'nonce-" + nonce + "'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'";
@@ -171,6 +211,8 @@ function showPreview(next, issue) {
   frame = next?.element;
   imageCredits = next?.credits;
   previewToken = next?.token;
+  previewFit = { scale: 1, fits: true };
+  showFitAction();
   lastPreviewFailed = Boolean(issue);
   elements['preview-empty'].hidden = Boolean(frame);
   elements['fit-preview'].hidden = !frame || elements.preview.hidden;
@@ -181,6 +223,7 @@ function showPreview(next, issue) {
     frame.classList.remove('preview-candidate');
     frame.removeAttribute('aria-hidden');
     if (!frame.isConnected) elements.preview.append(frame);
+    sendFitMode();
     if (imageCredits) elements.preview.append(imageCredits);
   }
 }
@@ -216,7 +259,10 @@ window.addEventListener('message', (event) => {
     return;
   }
   if (!frame || event.source !== frame.contentWindow || event.data?.preview !== previewToken) return;
-  if (event.data.kind === 'error') {
+  if (event.data.kind === 'fit' && event.data.mode === fitPreviewMode && Number.isFinite(event.data.scale)) {
+    previewFit = { scale: event.data.scale, fits: event.data.fits };
+    showFitAction();
+  } else if (event.data.kind === 'error') {
     lastPreviewFailed = true;
     elements['preview-error'].textContent = '预览运行错误 · ' + String(event.data.message).slice(0, 260);
     elements['preview-error'].hidden = false;
@@ -480,6 +526,7 @@ function showProject(project) {
   loadedVersion = null;
   elements['version-preview'].replaceChildren();
   elements['project-budget'].textContent = '';
+  if (activeProjectId !== (project?.id ?? null)) fitPreviewMode = 'auto';
   activeProjectId = project?.id ?? null;
   if (project && !Array.from(elements['project-list'].options).some(({ value }) => value === project.id)) {
     elements['project-list'].prepend(new Option(project.title, project.id));
@@ -654,9 +701,10 @@ elements.intro.querySelectorAll('[data-prompt]').forEach((button) => {
 elements['show-preview'].addEventListener('click', () => showView('preview'));
 elements['fit-preview'].addEventListener('click', () => {
   if (!frame) return;
-  fitPreview = !fitPreview;
-  elements['fit-preview'].setAttribute('aria-pressed', String(fitPreview));
-  frame.contentWindow.postMessage({ preview: previewToken, fit: fitPreview }, '*');
+  fitPreviewMode = fitPreviewMode === 'fit' || previewFit.scale < 1 ? 'original' : 'fit';
+  previewFit = { scale: 1, fits: false };
+  showFitAction();
+  sendFitMode();
 });
 elements['show-code'].addEventListener('click', () => showView('code'));
 elements['show-versions'].addEventListener('click', () => void showVersions());

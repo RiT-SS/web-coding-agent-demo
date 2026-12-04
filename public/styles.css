@@ -54,7 +54,7 @@ textarea { width: 100%; resize: vertical; min-height: 72px; max-height: 200px; b
 .views button[aria-pressed="true"] { background: #e7f2ec; color: var(--accent); font-weight: 700; }
 .preview-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 4px 10px; text-align: right; }
 #fit-preview { padding: 5px 8px; background: white; color: var(--muted); border: 1px solid var(--line); border-radius: 7px; font-size: 13px; white-space: nowrap; }
-#fit-preview[aria-pressed="true"] { color: var(--accent); border-color: #accdbd; background: #f0f8f4; }
+#fit-preview[data-fitted] { color: var(--accent); border-color: #accdbd; background: #f0f8f4; }
 .preview { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; background: #f9fbfa; }
 .preview iframe { border: 0; width: 100%; min-height: 0; flex: 1; background: white; }
 .preview .preview-candidate { position: absolute; inset: 0; height: 100%; visibility: hidden; pointer-events: none; }
