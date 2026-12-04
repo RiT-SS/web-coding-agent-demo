@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>网页工坊 · Atoms Demo</title>
-  <link rel="stylesheet" href="/styles.css?v=online-images">
-  <script type="module" src="/app.js?v=online-images"></script>
+  <link rel="stylesheet" href="/styles.css?v=preview-fit">
+  <script type="module" src="/app.js?v=preview-fit"></script>
 </head>
 <body>
   <header class="topbar">
@@ -47,7 +47,10 @@
           <button id="show-code" aria-controls="editor" aria-pressed="false" type="button">源码</button>
           <button id="show-versions" aria-controls="versions" aria-pressed="false" type="button" disabled>版本</button>
         </div>
-        <span id="build-status" class="muted" role="status"></span>
+        <div class="preview-actions">
+          <button id="fit-preview" type="button" aria-pressed="true" aria-controls="preview" title="切换适应窗口和原始尺寸" hidden>适应窗口</button>
+          <span id="build-status" class="muted" role="status"></span>
+        </div>
       </div>
       <div id="preview" class="preview">
         <div id="preview-error" class="runtime-error" role="status" hidden></div>

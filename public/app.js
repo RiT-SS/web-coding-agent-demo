@@ -1,7 +1,7 @@
 const elements = Object.fromEntries([
   'timeline', 'intro', 'model-status', 'compose', 'prompt', 'submit', 'new-project',
   'show-preview', 'show-code', 'preview', 'preview-empty', 'preview-error', 'editor',
-  'file-list', 'file-source', 'build-status', 'project-list', 'open-example',
+  'file-list', 'file-source', 'build-status', 'fit-preview', 'project-list', 'open-example',
   'delete-project', 'delete-dialog', 'delete-description', 'project-feedback', 'project-feedback-text', 'undo-delete',
   'project-budget', 'show-versions', 'versions', 'version-list', 'version-status', 'version-preview', 'restore-version',
 ].map((id) => [id, document.getElementById(id)]));
@@ -14,6 +14,7 @@ let activeFile = fileNames[0];
 let frame;
 let imageCredits;
 let previewToken;
+let fitPreview = true;
 let pendingPreview;
 let building = false;
 let lastPreviewFailed = false;
@@ -41,6 +42,7 @@ function showView(view) {
     elements[panel].hidden = !selected;
     elements['show-' + name].setAttribute('aria-pressed', String(selected));
   }
+  elements['fit-preview'].hidden = view !== 'preview' || !frame;
 }
 
 function renderCode() {
@@ -84,11 +86,54 @@ function makeImageCredits(images) {
   return details;
 }
 
+function fitSandboxToViewport(token, enabled) {
+  const root = document.documentElement;
+  const layout = document.createElement('style');
+  document.head.append(layout);
+  const minimumZoom = 0.55;
+  let scheduled = false;
+
+  function adapt() {
+    scheduled = false;
+    layout.textContent = '';
+    if (!enabled || !innerWidth || !innerHeight || !CSS.supports('zoom', '0.8')) return;
+
+    let zoom = 1;
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const width = root.scrollWidth;
+      const height = root.scrollHeight;
+      if (width <= innerWidth && height <= innerHeight) return;
+      zoom *= Math.min((innerWidth - 2) / width, (innerHeight - 2) / height);
+      if (zoom < minimumZoom) break;
+      layout.textContent = `html { zoom: ${zoom} !important; }`;
+      if (root.scrollWidth <= innerWidth && root.scrollHeight <= innerHeight) return;
+    }
+    layout.textContent = '';
+  }
+
+  function scheduleFit() {
+    if (scheduled) return;
+    scheduled = true;
+    requestAnimationFrame(adapt);
+  }
+
+  addEventListener('message', (event) => {
+    if (event.source !== parent || event.data?.preview !== token || typeof event.data.fit !== 'boolean') return;
+    enabled = event.data.fit;
+    scheduleFit();
+  });
+  addEventListener('resize', scheduleFit);
+  document.addEventListener('load', scheduleFit, true);
+  const observer = new ResizeObserver(scheduleFit);
+  observer.observe(document.body);
+  adapt();
+}
+
 function makePreview(projectFiles, images = []) {
   const token = crypto.randomUUID();
   const nonce = crypto.randomUUID();
   const imageData = Object.fromEntries(images.map(({ id, dataUrl }) => [id, dataUrl]));
-  const payload = JSON.stringify({ files: projectFiles, images: imageData, token }).replaceAll('<', '\\u003c');
+  const payload = JSON.stringify({ files: projectFiles, images: imageData, token, fit: fitPreview }).replaceAll('<', '\\u003c');
   const bootstrap = [
     'const project = ' + payload + ';',
     'const source = (name) => project.files[name].replace(/asset:(wm-[1-9][0-9]{0,14})(?![\\w-])/g, (ref, id) => project.images[id] || ref);',
@@ -103,6 +148,7 @@ function makePreview(projectFiles, images = []) {
     'script.nonce = document.currentScript.nonce;',
     'script.textContent = source("app.js");',
     'document.body.append(script);',
+    `(${fitSandboxToViewport.toString()})(project.token, project.fit);`,
     'report("ready", "");',
   ].join('\n');
   const policy = "default-src 'none'; script-src 'nonce-" + nonce + "'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'";
@@ -112,7 +158,8 @@ function makePreview(projectFiles, images = []) {
   element.referrerPolicy = 'no-referrer';
   element.srcdoc = '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">' +
     '<meta name="viewport" content="width=device-width,initial-scale=1">' +
-    '<meta http-equiv="Content-Security-Policy" content="' + policy + '"></head><body>' +
+    '<meta http-equiv="Content-Security-Policy" content="' + policy + '">' +
+    '<style>html{overscroll-behavior:contain}body{margin:0}</style></head><body>' +
     '<script nonce="' + nonce + '">' + bootstrap + '</script></body></html>';
   return { element, token, credits: makeImageCredits(images) };
 }
@@ -125,6 +172,7 @@ function showPreview(next) {
   previewToken = next?.token;
   lastPreviewFailed = false;
   elements['preview-empty'].hidden = Boolean(frame);
+  elements['fit-preview'].hidden = !frame || elements.preview.hidden;
   elements['preview-error'].hidden = true;
   elements['preview-error'].textContent = '';
   if (frame) {
@@ -553,6 +601,12 @@ elements.intro.querySelectorAll('[data-prompt]').forEach((button) => {
   });
 });
 elements['show-preview'].addEventListener('click', () => showView('preview'));
+elements['fit-preview'].addEventListener('click', () => {
+  if (!frame) return;
+  fitPreview = !fitPreview;
+  elements['fit-preview'].setAttribute('aria-pressed', String(fitPreview));
+  frame.contentWindow.postMessage({ preview: previewToken, fit: fitPreview }, '*');
+});
 elements['show-code'].addEventListener('click', () => showView('code'));
 elements['show-versions'].addEventListener('click', () => void showVersions());
 elements['version-list'].addEventListener('change', () => void loadVersion());
