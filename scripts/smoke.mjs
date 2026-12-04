@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
+import { zipSync } from 'fflate';
+import { PDFDocument } from 'pdf-lib';
 import site from '../dist/server/index.js';
 import { findInvalidFileReference } from '../worker/references.mjs';
 import { checkProjectScript } from '../worker/agent.mjs';
@@ -25,16 +27,28 @@ sqlite.prepare('INSERT INTO model_attempts (id, owner, micros) VALUES (?, ?, ?)'
 sqlite.exec(readFileSync('drizzle/0003_project_budget_and_versions.sql', 'utf8'));
 sqlite.exec(readFileSync('drizzle/0004_project_images.sql', 'utf8'));
 sqlite.exec(readFileSync('drizzle/0005_stopped_builds.sql', 'utf8'));
+sqlite.exec(readFileSync('drizzle/0006_project_attachments.sql', 'utf8'));
 assert.equal(sqlite.prepare('SELECT deleted_at FROM projects WHERE id = ?').get('legacy').deleted_at, null);
 assert.deepEqual({ ...sqlite.prepare('SELECT project_id, micros FROM model_attempts WHERE id = ?').get('legacy-usage') },
   { project_id: null, micros: 15 });
+const execute = Symbol('execute statement in a transaction');
 const DB = { prepare(sql) {
   const query = sqlite.prepare(sql);
   return { bind(...values) {
     return { async first() { return query.get(...values) ?? null; },
       async all() { return { results: query.all(...values) }; },
-      async run() { return query.run(...values); } };
+      async run() { return query.run(...values); }, [execute]: () => query.run(...values) };
   } };
+}, async batch(statements) {
+  sqlite.exec('BEGIN');
+  try {
+    const result = statements.map((statement) => statement[execute]());
+    sqlite.exec('COMMIT');
+    return result;
+  } catch (error) {
+    sqlite.exec('ROLLBACK');
+    throw error;
+  }
 } };
 const env = { DB };
 const origin = 'https://workbench.example';
@@ -130,7 +144,9 @@ globalThis.fetch = async (url, options) => {
   assert.ok(input.max_completion_tokens > 5500 && input.max_completion_tokens < 112_000);
   const results = input.messages.filter((message) => message.role === 'tool' && !message.tool_call_id.startsWith('mode_'));
   const step = results.length;
-  const prompt = input.messages.findLast((message) => message.role === 'user' && message.content.startsWith('当前文件：')).content;
+  const requestText = (message) => Array.isArray(message.content) ? message.content[0]?.text : message.content;
+  const requestMessage = input.messages.findLast((message) => message.role === 'user' && requestText(message)?.startsWith('当前文件：'));
+  const prompt = requestText(requestMessage);
   const toolNames = input.tools.map(({ function: tool }) => tool.name);
   const canWrite = toolNames.includes('write_file');
   const routeEdit = () => complete([{ tool_calls: [{ index: 0, id: 'mode_edit', type: 'function',
@@ -138,7 +154,7 @@ globalThis.fetch = async (url, options) => {
   const reply = (content) => complete([{ content }], 'stop');
 
   if (prompt.includes('问候聊天测试')) {
-    assert.deepEqual(toolNames, ['begin_edit', 'list_files', 'read_file']);
+    assert.deepEqual(toolNames, ['begin_edit', 'list_files', 'read_file', 'read_attachment']);
     assert.ok(!input.messages.some(({ content }) => content?.includes('的源码数据：')));
     return reply('你好，今天也可以聊聊编程。');
   }
@@ -148,6 +164,27 @@ globalThis.fetch = async (url, options) => {
     assert.ok(input.messages.some(({ content }) => content?.startsWith('本轮 @ 指定的 index.html 源码数据：') && content.includes('<h1>报价计算器</h1>')));
     assert.ok(!input.messages.some(({ content }) => /@ 指定的 (?:style\.css|app\.js) 源码数据：/.test(content ?? '')));
     return reply('当前页面标题是报价计算器。');
+  }
+  if (prompt.includes('本地文件聊天测试')) {
+    assert.equal(canWrite, false);
+    const parts = requestMessage.content;
+    assert.ok(parts.some((part) => part.type === 'image_url' && part.image_url.url === 'data:image/png;base64,' + samplePng));
+    assert.ok(parts.some((part) => part.type === 'file' && part.file.file_data.startsWith('data:application/pdf;base64,')));
+    assert.ok(parts.some((part) => part.type === 'text' && part.text.includes('Word 需求 & 验收')));
+    assert.ok(parts.some((part) => part.type === 'text' && part.text.includes('纯文本规格')));
+    return reply('已读取图片、PDF、Word 和文本。');
+  }
+  if (prompt.includes('重新读取附件测试')) {
+    assert.equal(canWrite, false);
+    if (step === 0) {
+      const historyText = input.messages.find(({ role, content }) => role === 'user' && typeof content === 'string' && content.includes('本地文件聊天测试')).content;
+      const match = /截图\.png（(up-[a-f0-9]{32})）/.exec(historyText);
+      assert.ok(match);
+      return complete([{ tool_calls: [{ index: 0, id: 'read_local', type: 'function',
+        function: { name: 'read_attachment', arguments: JSON.stringify({ id: match[1] }) } }] }], 'tool_calls');
+    }
+    assert.equal(requestMessage.content.find((part) => part.type === 'image_url').image_url.url, 'data:image/png;base64,' + samplePng);
+    return reply('重新看过这张截图。');
   }
   if (prompt.includes('查阅源码测试')) {
     assert.equal(canWrite, false);
@@ -469,8 +506,36 @@ try {
   assert.deepEqual((await (await request(talkRoute, { cookie })).json()).files, talk.files);
   assert.equal((await (await request(talkRoute + '/preview-result', { method: 'POST', cookie,
     payload: { buildId: chatCandidate.buildId, accepted: true } })).json()).accepted, true);
+
+  const uploadedProject = await (await request('/api/projects', { method: 'POST', cookie })).json();
+  const uploadedRoute = '/api/projects/' + uploadedProject.id;
+  const form = new FormData();
+  form.set('request', JSON.stringify({ ...payload, projectId: uploadedProject.id, prompt: '本地文件聊天测试，请只查看附件。' }));
+  form.append('files', new Blob([Buffer.from(samplePng, 'base64')], { type: 'image/png' }), '截图.png');
+  const pdf = await PDFDocument.create();
+  pdf.addPage().drawText('Fixture PDF');
+  form.append('files', new Blob([await pdf.save()], { type: 'application/pdf' }), '报告.pdf');
+  const word = zipSync({ 'word/document.xml': encoder.encode('<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Word 需求 &amp; 验收</w:t></w:r></w:p></w:body></w:document>') });
+  form.append('files', new Blob([word]), '需求.docx');
+  form.append('files', new Blob(['纯文本规格']), '规格.txt');
+  const uploaded = await eventList(await site.fetch(new Request(origin + '/api/generate', {
+    method: 'POST', headers: { Cookie: cookie, Origin: origin }, body: form,
+  }), env, ctx));
+  assert.equal(uploaded.at(-1).summary, '已读取图片、PDF、Word 和文本。');
+  const metadata = uploaded.find(({ type }) => type === 'attachments').attachments;
+  assert.deepEqual(metadata.map(({ kind }) => kind), ['image', 'pdf', 'word', 'text']);
+  const savedAttachments = await (await request(uploadedRoute, { cookie })).json();
+  assert.deepEqual(savedAttachments.turns[0].attachments, metadata);
+  const imagePath = uploadedRoute + '/attachments/' + metadata[0].id;
+  assert.equal((await request(imagePath)).status, 404);
+  const downloaded = await request(imagePath, { cookie });
+  assert.match(downloaded.headers.get('content-disposition'), /^attachment;/);
+  assert.equal(Buffer.from(await downloaded.arrayBuffer()).toString('base64'), samplePng);
+  const repeated = await eventList(await request('/api/generate', { method: 'POST', cookie,
+    payload: { ...payload, projectId: uploadedProject.id, prompt: '重新读取附件测试：重新打开刚才的截图。' } }));
+  assert.equal(repeated.at(-1).summary, '重新看过这张截图。');
 } finally {
   globalThis.fetch = nativeFetch;
   sqlite.close();
 }
-console.log('Verified read-only chat, conversation context, selective file mentions, authorized edits, budget and cancellation. No paid calls.');
+console.log('Verified image, PDF, DOCX and text attachment model parts, project-only download and attachment recall, plus prior chat and coding workflows. No paid calls.');

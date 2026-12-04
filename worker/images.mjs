@@ -1,9 +1,11 @@
+import { attachmentId, readAttachments, uploadedImageCredit, uploadedImageCredits } from './attachments.mjs';
+
 const commons = 'https://commons.wikimedia.org';
 const uploads = new Set(['upload.wikimedia.org', 'thumb.wikimedia.org']);
 const userAgent = 'AtomsWorkbenchDemo/1.0 (https://github.com/RiT-SS/web-coding-agent-demo)';
 const maxImageBytes = 120 * 1024;
 const maxProjectImages = 24;
-const imageReference = /asset:(wm-[1-9][0-9]{0,14})(?![\w-])/g;
+const imageReference = /asset:((?:wm-[1-9][0-9]{0,14}|up-[a-f0-9]{32}))(?![\w-])/g;
 const licenses = {
   pd: ['公有领域', ''],
   'pdm': ['公有领域', 'https://creativecommons.org/publicdomain/mark/1.0/'],
@@ -123,17 +125,28 @@ export function referencedImageIds(files) {
 export async function imageCredits(db, projectId, files) {
   const ids = referencedImageIds(files);
   if (!ids.length) return [];
+  const external = ids.filter((id) => id.startsWith('wm-'));
+  const local = await uploadedImageCredits(db, projectId, ids.filter((id) => attachmentId.test(id)));
+  if (!external.length) return local;
   const { results } = await db.prepare(`
-    SELECT credit FROM project_images WHERE project_id = ? AND id IN (${ids.map(() => '?').join(',')})
-  `).bind(projectId, ...ids).all();
-  return results.map(({ credit }) => JSON.parse(credit));
+    SELECT credit FROM project_images WHERE project_id = ? AND id IN (${external.map(() => '?').join(',')})
+  `).bind(projectId, ...external).all();
+  return [...local, ...results.map(({ credit }) => JSON.parse(credit))];
 }
 
 export async function withImages(db, projectId, result) {
   const ids = referencedImageIds(result.files);
   if (!ids.length) return result;
-  const { results } = await db.prepare(`
-    SELECT credit, data_url AS dataUrl FROM project_images WHERE project_id = ? AND id IN (${ids.map(() => '?').join(',')})
-  `).bind(projectId, ...ids).all();
-  return { ...result, images: results.map(({ credit, dataUrl }) => ({ ...JSON.parse(credit), dataUrl })) };
+  const external = ids.filter((id) => id.startsWith('wm-'));
+  const local = await readAttachments(db, projectId, ids.filter((id) => attachmentId.test(id)));
+  const images = local.filter(({ metadata }) => metadata.kind === 'image').map(({ metadata, data }) => ({
+    ...uploadedImageCredit(metadata), dataUrl: `data:${metadata.mime};base64,${data}`,
+  }));
+  if (external.length) {
+    const { results } = await db.prepare(`
+      SELECT credit, data_url AS dataUrl FROM project_images WHERE project_id = ? AND id IN (${external.map(() => '?').join(',')})
+    `).bind(projectId, ...external).all();
+    images.push(...results.map(({ credit, dataUrl }) => ({ ...JSON.parse(credit), dataUrl })));
+  }
+  return { ...result, images };
 }

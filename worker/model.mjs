@@ -116,14 +116,16 @@ async function settle(db, reservation, updates, inputEstimate) {
   }
 }
 
-export async function askModel(env, owner, projectId, requestId, messages, tools, signal) {
+export async function askModel(env, owner, projectId, requestId, messages, tools, signal, attachmentTokens = 0) {
   signal.throwIfAborted();
   const payload = {
     model, messages, tools, parallel_tool_calls: false, stream: true, stream_options: { include_usage: true },
     reasoning_effort: 'none', service_tier: 'default', store: false,
   };
-  // Reserve for the serialized prompt and ask the API to stop before it can exceed the balance.
-  const inputEstimate = encoder.encode(JSON.stringify(payload)).byteLength + 1024;
+  // Images and PDFs are billed for decoded content, not their Base64 transport.
+  const textMessages = messages.map((message) => Array.isArray(message.content)
+    ? { ...message, content: message.content.filter(({ type }) => type === 'text') } : message);
+  const inputEstimate = encoder.encode(JSON.stringify({ ...payload, messages: textMessages })).byteLength + 1024 + attachmentTokens;
   const reservation = await reserve(env, owner, projectId, requestId, inputEstimate);
   const updates = { dispatched: false, rejected: false, outputBytes: 0, usage: null };
   try {

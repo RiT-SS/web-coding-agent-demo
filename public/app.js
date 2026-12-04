@@ -1,5 +1,6 @@
 const elements = Object.fromEntries([
   'timeline', 'intro', 'model-status', 'compose', 'prompt', 'file-mentions', 'submit', 'new-project',
+  'draft-attachments', 'attachment-status', 'attachment-input', 'add-attachment',
   'show-preview', 'show-code', 'preview', 'preview-empty', 'preview-error', 'editor',
   'file-list', 'file-source', 'build-status', 'fit-preview', 'project-list', 'open-example',
   'delete-project', 'delete-dialog', 'delete-description', 'project-feedback', 'project-feedback-text', 'undo-delete',
@@ -8,7 +9,7 @@ const elements = Object.fromEntries([
 
 const fileNames = ['index.html', 'style.css', 'app.js'];
 const toolLabels = { list_files: '列出文件', read_file: '读取文件', write_file: '写入文件', edit_file: '局部编辑', check_project: '检查项目',
-  find_images: '搜索图片', import_images: '导入图片', chat_reply: '对话回复' };
+  find_images: '搜索图片', import_images: '导入图片', chat_reply: '对话回复', read_attachment: '读取附件' };
 let files = {};
 let activeFile = fileNames[0];
 let frame;
@@ -29,6 +30,112 @@ let versionRequest = 0;
 let versionChoices = [];
 let loadedVersion = null;
 let mentionMenu = null;
+const drafts = [];
+const imageFile = /\.(?:png|jpe?g|webp|gif)$/i;
+const documentFile = /\.(?:pdf|docx|txt|text|md|markdown|csv|tsv|json|xml|html?|css|[cm]?js|log)$/i;
+const mib = 1024 * 1024;
+
+function attachmentStatus(message = '') {
+  const status = elements['attachment-status'];
+  status.textContent = message;
+  status.hidden = !message;
+}
+
+function renderDrafts() {
+  const list = elements['draft-attachments'];
+  list.hidden = !drafts.length;
+  list.replaceChildren(...drafts.map(({ file, preview }, index) => {
+    const item = document.createElement('li');
+    if (preview) {
+      const image = document.createElement('img');
+      image.src = preview;
+      image.alt = '';
+      item.append(image);
+    }
+    const name = document.createElement('span');
+    name.textContent = file.name;
+    name.title = file.name;
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.textContent = '×';
+    remove.disabled = building;
+    remove.setAttribute('aria-label', '移除附件 ' + file.name);
+    remove.addEventListener('click', () => {
+      if (preview) URL.revokeObjectURL(preview);
+      drafts.splice(index, 1);
+      attachmentStatus();
+      renderDrafts();
+    });
+    item.append(name, remove);
+    return item;
+  }));
+}
+
+function clearDrafts() {
+  for (const { preview } of drafts) if (preview) URL.revokeObjectURL(preview);
+  drafts.length = 0;
+  attachmentStatus();
+  renderDrafts();
+}
+
+function addDrafts(entries) {
+  if (building) return;
+  const errors = [];
+  let total = drafts.reduce((size, { file }) => size + file.size, 0);
+  for (const file of entries) {
+    const image = imageFile.test(file.name) || /^image\/(?:png|jpeg|webp|gif)$/.test(file.type);
+    if (!image && !documentFile.test(file.name)) { errors.push(`「${file.name}」格式暂不支持`); continue; }
+    if (!file.size || file.size > 8 * mib) { errors.push(`「${file.name}」为空或超过 8 MB`); continue; }
+    if (drafts.length >= 5 || total + file.size > 12 * mib) { errors.push('每轮最多 5 个附件，合计不超过 12 MB'); break; }
+    total += file.size;
+    drafts.push({ file, image, preview: image ? URL.createObjectURL(file) : null });
+  }
+  attachmentStatus(errors.join(' · '));
+  renderDrafts();
+}
+
+async function uploadFile({ file, image }, signal) {
+  if (!image) return file;
+  const bitmap = await createImageBitmap(file).catch(() => { throw new Error('无法读取图片「' + file.name + '」。'); });
+  try {
+    signal.throwIfAborted();
+    const knownType = /^image\/(?:png|jpeg|webp)$/.test(file.type);
+    if (knownType && file.size <= 2 * mib && Math.max(bitmap.width, bitmap.height) <= 2048) return file;
+    const scale = Math.min(1, 1600 / Math.max(bitmap.width, bitmap.height));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+    canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+    canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/webp', 0.88));
+    if (!blob) throw new Error('无法读取图片「' + file.name + '」。');
+    const extension = blob.type === 'image/webp' ? '.webp' : '.png';
+    return new File([blob], file.name.replace(/\.[^.]*$/, '') + extension, { type: blob.type });
+  } finally {
+    bitmap.close();
+  }
+}
+
+function renderTurnAttachments(list, attachments, projectId) {
+  list.replaceChildren(...attachments.map(({ id, name }) => {
+    const item = document.createElement('li');
+    const label = document.createElement(id ? 'a' : 'span');
+    label.textContent = name;
+    label.title = name;
+    if (id) label.href = '/api/projects/' + projectId + '/attachments/' + encodeURIComponent(id);
+    item.append(label);
+    return item;
+  }));
+}
+
+function addTurnAttachments(attachments, projectId) {
+  if (!attachments.length) return null;
+  const list = document.createElement('ul');
+  list.className = 'attachment-list';
+  list.setAttribute('aria-label', '本轮附件');
+  renderTurnAttachments(list, attachments, projectId);
+  elements.timeline.append(list);
+  return list;
+}
 
 function closeFileMentions() {
   mentionMenu = null;
@@ -136,7 +243,8 @@ function makeImageCredits(images) {
   }
   for (const { title, source, author, license, licenseUrl } of images) {
     const item = document.createElement('li');
-    item.append(link(title || 'Wikimedia Commons 图片', source), author ? ` · ${author} · ` : ' · ',
+    item.append(source ? link(title || 'Wikimedia Commons 图片', source) : title,
+      author ? ` · ${author} · ` : ' · ',
       licenseUrl ? link(license, licenseUrl) : license, ' · 缩略图，可按页面样式裁切或调整显示');
     list.append(item);
   }
@@ -227,7 +335,7 @@ function makePreview(projectFiles, images = []) {
   const payload = JSON.stringify({ files: projectFiles, images: imageData, token, fitMode: fitPreviewMode }).replaceAll('<', '\\u003c');
   const bootstrap = [
     'const project = ' + payload + ';',
-    'const source = (name) => project.files[name].replace(/asset:(wm-[1-9][0-9]{0,14})(?![\\w-])/g, (ref, id) => project.images[id] || ref);',
+    'const source = (name) => project.files[name].replace(/asset:((?:wm-[1-9][0-9]{0,14}|up-[a-f0-9]{32}))(?![\\w-])/g, (ref, id) => project.images[id] || ref);',
     'const report = (kind, message) => parent.postMessage({preview: project.token, kind, message}, "*");',
     'addEventListener("error", (event) => report("error", event.message || "预览脚本出错"));',
     'addEventListener("unhandledrejection", (event) => report("error", String(event.reason)));',
@@ -409,6 +517,11 @@ async function applyCandidate(event, build) {
 
 async function reportEvent(event, build) {
   build.controller.signal.throwIfAborted();
+  if (event.type === 'attachments') {
+    if (build.attachmentList) renderTurnAttachments(build.attachmentList, event.attachments, build.projectId);
+    elements['build-status'].textContent = '正在回复…';
+    return false;
+  }
   if (event.type === 'mode' && event.mode === 'edit') {
     elements['build-status'].textContent = frame ? '正在修改网页…' : '正在生成网页…';
     return false;
@@ -463,6 +576,8 @@ function updateSubmitAction() {
 function setBusy(busy) {
   building = busy;
   updateSubmitAction();
+  elements['add-attachment'].disabled = busy;
+  renderDrafts();
   if (busy) closeFileMentions();
   elements.prompt.placeholder = frame ? '提问或描述修改，输入 @ 可选择项目文件…' : '问个问题，或描述你想做的网页…';
   elements['new-project'].disabled = busy;
@@ -581,7 +696,10 @@ function showProject(project) {
   loadedVersion = null;
   elements['version-preview'].replaceChildren();
   elements['project-budget'].textContent = '';
-  if (activeProjectId !== (project?.id ?? null)) fitPreviewMode = 'fit';
+  if (activeProjectId !== (project?.id ?? null)) {
+    fitPreviewMode = 'fit';
+    if (!activeBuild) clearDrafts();
+  }
   activeProjectId = project?.id ?? null;
   if (project && !Array.from(elements['project-list'].options).some(({ value }) => value === project.id)) {
     elements['project-list'].prepend(new Option(project.title, project.id));
@@ -602,6 +720,7 @@ function showProject(project) {
   for (const turn of turns) {
     trace = undefined;
     addMessage(turn.prompt, 'user');
+    addTurnAttachments(turn.attachments ?? [], activeProjectId);
     turn.events.forEach(addToolEvent);
     if (turn.error) addMessage(turn.error, 'error');
     else {
@@ -682,8 +801,9 @@ async function undoDelete() {
 
 elements.compose.addEventListener('submit', async (event) => {
   event.preventDefault();
-  const prompt = elements.prompt.value.trim();
-  if (building || !prompt || !modelConfigured) return;
+  const typed = elements.prompt.value.trim();
+  if (building || (!typed && !drafts.length) || !modelConfigured) return;
+  const prompt = typed || '请查看本轮附件。';
   const build = { id: crypto.randomUUID(), controller: new AbortController() };
   activeBuild = build;
   setBusy(true);
@@ -696,13 +816,28 @@ elements.compose.addEventListener('submit', async (event) => {
     build.projectId = activeProjectId;
     elements.prompt.value = '';
     trace = undefined;
-    elements['build-status'].textContent = '正在回复…';
+    elements['build-status'].textContent = drafts.length ? '正在上传附件…' : '正在回复…';
     addMessage(prompt, 'user');
+    build.attachmentList = addTurnAttachments(drafts.map(({ file }) => ({ name: file.name })), build.projectId);
+    const data = JSON.stringify({ prompt, projectId: build.projectId, buildId: build.id, previewConfirmation: true });
+    let body = data;
+    let headers = { 'Content-Type': 'application/json' };
+    if (drafts.length) {
+      const form = new FormData();
+      form.set('request', data);
+      for (const draft of drafts) {
+        const file = await uploadFile(draft, signal);
+        signal.throwIfAborted();
+        form.append('files', file);
+      }
+      body = form;
+      headers = undefined;
+    }
     const response = await fetch('/api/generate', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, signal,
-      body: JSON.stringify({ prompt, projectId: build.projectId, buildId: build.id, previewConfirmation: true }),
+      method: 'POST', headers, signal, body,
     });
     await consumeBuild(response, build);
+    clearDrafts();
   } catch (error) {
     stopped = build.controller.signal.aborted;
     if (stopped) {
@@ -717,7 +852,7 @@ elements.compose.addEventListener('submit', async (event) => {
       failed = true;
       addMessage(error.message, 'error');
     }
-    if (!elements.prompt.value) elements.prompt.value = prompt;
+    if (!elements.prompt.value) elements.prompt.value = typed;
   } finally {
     activeBuild = null;
     elements['build-status'].textContent = stopped ? '已停止生成' : failed ? '本轮未完成' :
@@ -726,6 +861,23 @@ elements.compose.addEventListener('submit', async (event) => {
     elements.prompt.focus();
     void refreshBudget();
   }
+});
+
+elements['add-attachment'].addEventListener('click', () => elements['attachment-input'].click());
+elements['attachment-input'].addEventListener('change', () => {
+  addDrafts(elements['attachment-input'].files);
+  elements['attachment-input'].value = '';
+  elements.prompt.focus();
+});
+elements.compose.addEventListener('paste', (event) => {
+  const clipboard = event.clipboardData;
+  if (!clipboard) return;
+  let entries = [...clipboard.files];
+  if (!entries.length) entries = [...(clipboard.items ?? [])].filter(({ kind }) => kind === 'file')
+    .map((item) => item.getAsFile()).filter(Boolean);
+  if (!entries.length) return;
+  if (!clipboard.getData('text/plain')) event.preventDefault();
+  addDrafts(entries);
 });
 
 elements.submit.addEventListener('click', () => {

@@ -49,6 +49,16 @@ textarea { width: 100%; resize: vertical; min-height: 72px; max-height: 200px; b
 #file-mentions [role="option"]:hover, #file-mentions [aria-selected="true"] { color: var(--accent); background: #e7f2ec; }
 .compose-footer { display: flex; justify-content: space-between; align-items: center; margin-top: 7px; padding-left: 7px; gap: 8px; }
 .compose-meta { display: grid; gap: 3px; min-width: 0; }
+.compose-actions { display: flex; gap: 6px 12px; align-items: center; flex-wrap: wrap; }
+#add-attachment { padding: 4px 8px; border: 1px solid var(--line); border-radius: 7px; background: white; color: var(--accent); font-size: 13px; }
+.attachment-list { list-style: none; display: flex; flex-wrap: wrap; gap: 6px; padding: 0; margin: 6px 0; }
+.attachment-list li { display: flex; min-width: 0; max-width: 100%; gap: 6px; align-items: center; border: 1px solid var(--line); border-radius: 7px; padding: 4px 7px; font-size: 13px; background: #f7faf8; }
+.attachment-list li :is(a, span) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.attachment-list a { color: var(--accent); }
+.attachment-list img { width: 30px; height: 30px; border-radius: 4px; object-fit: cover; }
+.attachment-list button { background: transparent; border: 0; color: var(--muted); font-size: 17px; line-height: 1; }
+.timeline .attachment-list { margin-bottom: 12px; }
+#attachment-status { font-size: 13px; padding: 3px 0; }
 #project-budget { color: var(--ink); }
 #submit { flex-shrink: 0; }
 #submit { color: white; background: var(--accent); border-radius: 8px; border: 0; padding: 8px 13px; font-size: 14px; font-weight: 640; }

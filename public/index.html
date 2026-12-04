@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>网页工坊 · Atoms Demo</title>
-  <link rel="stylesheet" href="/styles.css?v=chat-mentions">
-  <script type="module" src="/app.js?v=default-fit"></script>
+  <link rel="stylesheet" href="/styles.css?v=local-attachments">
+  <script type="module" src="/app.js?v=local-attachments"></script>
 </head>
 <body>
   <header class="topbar">
@@ -33,10 +33,15 @@
       </div>
       <form id="compose" class="compose">
         <label for="prompt" class="visually-hidden">输入问题或网页需求</label>
-        <textarea id="prompt" rows="3" placeholder="问个问题，或描述你想做的网页…" aria-controls="file-mentions" aria-autocomplete="list" required></textarea>
+        <textarea id="prompt" rows="3" placeholder="问个问题，或描述你想做的网页…" aria-controls="file-mentions" aria-autocomplete="list"></textarea>
         <ul id="file-mentions" role="listbox" aria-label="可引用的项目文件" hidden></ul>
+        <ul id="draft-attachments" class="attachment-list" aria-label="待发送附件" hidden></ul>
+        <p id="attachment-status" class="muted" role="status" hidden></p>
+        <input id="attachment-input" type="file" multiple hidden accept=".png,.jpg,.jpeg,.webp,.gif,.pdf,.docx,.txt,.text,.md,.markdown,.csv,.tsv,.json,.xml,.htm,.html,.css,.js,.cjs,.mjs,.log">
         <div class="compose-footer">
-          <div class="compose-meta"><span id="project-budget" class="muted" role="status" hidden></span><span class="muted">Ctrl + Enter 发送</span></div>
+          <div class="compose-meta"><span id="project-budget" class="muted" role="status" hidden></span>
+            <div class="compose-actions"><button id="add-attachment" type="button" title="也可以在输入框粘贴图片或文件">添加附件</button><span class="muted">Ctrl + Enter 发送</span></div>
+          </div>
           <button id="submit" type="submit" disabled>发送</button>
         </div>
       </form>

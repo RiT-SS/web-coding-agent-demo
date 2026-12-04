@@ -1,5 +1,6 @@
 import { assets } from 'site:assets';
 import example from './example.json';
+import { attachmentId, downloadAttachment, maxUploadBytes, openAttachment, storeAttachments } from './attachments.mjs';
 import { checkProjectScript, runAgent } from './agent.mjs';
 import { describeChanges } from './changes.mjs';
 import { withImages } from './images.mjs';
@@ -39,8 +40,31 @@ async function readJson(request) {
 }
 
 async function readPrompt(request) {
-  const data = await readJson(request);
-  const prompt = typeof data?.prompt === 'string' ? data.prompt.trim() : '';
+  const type = request.headers.get('content-type') ?? '';
+  let data;
+  let files = [];
+  if (type.startsWith('multipart/form-data;')) {
+    const maxBody = maxUploadBytes + 1024 * 1024;
+    let size = 0;
+    const chunks = [];
+    for await (const chunk of request.body ?? []) {
+      size += chunk.byteLength;
+      if (size > maxBody) throw new HttpError(413, '本轮附件合计过大，请分开上传。');
+      chunks.push(chunk);
+    }
+    try {
+      const form = await new Response(new Blob(chunks), { headers: { 'Content-Type': type } }).formData();
+      data = JSON.parse(form.get('request'));
+      files = form.getAll('files');
+      if (files.some((file) => typeof file?.arrayBuffer !== 'function')) throw new Error();
+    } catch {
+      throw new HttpError(400, '无法读取附件上传请求。');
+    }
+  } else {
+    data = await readJson(request);
+  }
+  const text = typeof data?.prompt === 'string' ? data.prompt.trim() : '';
+  const prompt = text || (files.length ? '请查看本轮附件。' : '');
   if (!prompt || !idPattern.test(data?.projectId ?? '')) {
     throw new HttpError(400, '请选择项目并输入需求。');
   }
@@ -48,7 +72,7 @@ async function readPrompt(request) {
   if (data.previewConfirmation !== true) {
     throw new HttpError(409, '工作台已更新，请刷新页面后继续修改。');
   }
-  return { prompt, projectId: data.projectId, buildId: data.buildId };
+  return { prompt, projectId: data.projectId, buildId: data.buildId, files };
 }
 
 async function waitForStoppedUsage(db, projectId, requestId) {
@@ -61,7 +85,7 @@ async function waitForStoppedUsage(db, projectId, requestId) {
   } while (Date.now() < deadline);
 }
 
-function streamBuild(env, ctx, owner, prompt, project, requestSignal) {
+function streamBuild(env, ctx, owner, prompt, project, files, requestSignal) {
   const build = new AbortController();
   let finished = false;
   let timer;
@@ -88,16 +112,21 @@ function streamBuild(env, ctx, owner, prompt, project, requestSignal) {
       if (requestSignal.aborted) disconnected();
       timer = setTimeout(watchBuild, 750);
       const events = [];
+      let metadata = [];
       function emit(event) {
         if (event.type === 'tool') events.push(event);
         try { controller.enqueue(encoder.encode(JSON.stringify(event) + '\n')); } catch { /* visitor navigated away */ }
       }
       ctx.waitUntil((async () => {
         try {
+          const attachments = await storeAttachments(env.DB, project.id, files, build.signal);
+          metadata = attachments.map((file) => file.metadata);
+          if (metadata.length) emit({ type: 'attachments', attachments: metadata });
           const result = await runAgent({ env, owner, projectId: project.id, requestId: project.requestId,
-            prompt, currentFiles: project.files, turns: project.turns, signal: build.signal, emit });
+            prompt, currentFiles: project.files, turns: project.turns, attachments, signal: build.signal, emit });
           build.signal.throwIfAborted();
           const turn = { prompt, events, mode: result.mode, summary: result.summary, changed: result.changed };
+          if (metadata.length) turn.attachments = metadata;
           if (result.changed.length) {
             turn.changes = describeChanges(project.files, result.files, result.changed);
             const preview = await withImages(env.DB, project.id, result);
@@ -117,7 +146,8 @@ function streamBuild(env, ctx, owner, prompt, project, requestSignal) {
             error instanceof HttpError ? error.message : '本轮构建未能完成，已保留上一版代码。';
           let saved;
           try {
-            saved = await recordTurn(env.DB, owner, project, { prompt, events, error: message });
+            saved = await recordTurn(env.DB, owner, project, { prompt, events, error: message,
+              ...(metadata.length ? { attachments: metadata } : {}) });
           } catch { /* a stale lease may no longer update this project */ }
           emit({ type: 'error', error: message, ...saved });
         } finally {
@@ -177,6 +207,12 @@ async function routes(request, env, ctx, url, owner) {
       await getProject(env.DB, owner, id);
       return json(await projectUsage(env, id));
     }
+    if (method === 'GET' && action?.startsWith('attachments/')) {
+      const fileId = action.slice('attachments/'.length);
+      if (!attachmentId.test(fileId)) throw new HttpError(404, '找不到这个附件。');
+      await getProject(env.DB, owner, id);
+      return downloadAttachment(await openAttachment(env.DB, id, fileId));
+    }
     if (action === 'stop' && method === 'POST') {
       const data = await readJson(request);
       if (!idPattern.test(data?.buildId ?? '')) throw new HttpError(400, '生成请求编号无效。');
@@ -202,9 +238,9 @@ async function routes(request, env, ctx, url, owner) {
   }
   if (method === 'POST' && path === '/api/generate') {
     if (!env.OPENAI_API_KEY) throw new HttpError(503, '在线生成暂不可用，可以先打开预置示例。');
-    const { prompt, projectId, buildId } = await readPrompt(request);
+    const { prompt, projectId, buildId, files } = await readPrompt(request);
     const project = await claimProject(env.DB, owner, projectId, buildId);
-    return streamBuild(env, ctx, owner, prompt, project, request.signal);
+    return streamBuild(env, ctx, owner, prompt, project, files, request.signal);
   }
   return json({ error: '页面不存在。' }, 404);
 }

@@ -6,7 +6,7 @@ const attributes = /\s+([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/
 function describeReference(value, where, allowImage) {
   const target = value.trim();
   if (!target || target.startsWith('#') || (allowImage &&
-      (/^data:image\//i.test(target) || /^asset:wm-[1-9][0-9]{0,14}$/.test(target)))) return null;
+      (/^data:image\//i.test(target) || /^asset:(?:wm-[1-9][0-9]{0,14}|up-[a-f0-9]{32})$/.test(target)))) return null;
   const shown = '「' + target.slice(0, 120) + '」';
   if (/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(target)) {
     return where + ' 不支持此外部或独立资源 ' + shown + '。请改为页内内容或内嵌图片。';
