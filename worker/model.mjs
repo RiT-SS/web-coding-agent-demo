@@ -42,15 +42,29 @@ export async function askModel(env, owner, messages, tools, signal) {
     model, messages, tools, parallel_tool_calls: false, max_completion_tokens: maxOutputTokens,
     reasoning_effort: 'none', store: false,
   });
-  const id = await reserve(env.DB, owner, body);
-  const response = await fetch('https://api.openai.com/v1/chat/completions', {
-    method: 'POST',
-    headers: { Authorization: 'Bearer ' + env.OPENAI_API_KEY, 'Content-Type': 'application/json' },
-    body, signal, redirect: 'error',
-  });
-  const reply = await response.json().catch(() => ({}));
-  await settle(env.DB, id, reply.usage);
+  let phase = 'reserve';
+  let response;
+  let reply;
+  try {
+    const id = await reserve(env.DB, owner, body);
+    phase = 'request';
+    response = await fetch('https://api.openai.com/v1/chat/completions', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + env.OPENAI_API_KEY, 'Content-Type': 'application/json' },
+      body, signal, redirect: 'manual',
+    });
+    reply = await response.json().catch(() => ({}));
+    phase = 'settle';
+    await settle(env.DB, id, reply.usage);
+  } catch (error) {
+    if (!(error instanceof HttpError)) {
+      const detail = String(error?.message ?? '').replaceAll(env.OPENAI_API_KEY, '[redacted]').slice(0, 240);
+      console.error('Model request failed', phase, error?.name, detail);
+    }
+    throw error;
+  }
   if (!response.ok) {
+    console.warn('Model API rejected the request', response.status);
     // Keep failed requests reserved unless the API reports actual usage.
     throw new HttpError(502, response.status === 429 ? '模型服务暂时限流或额度不足。' : '模型服务请求失败。');
   }

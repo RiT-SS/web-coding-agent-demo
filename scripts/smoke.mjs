@@ -60,6 +60,7 @@ const missingCss = 'h1 { background: url("./missing.png"); }';
 const invalidHtml = '<img src="./missing-again.png">';
 globalThis.fetch = async (url, options) => {
   assert.equal(url, 'https://api.openai.com/v1/chat/completions');
+  assert.equal(options.redirect, 'manual');
   const input = JSON.parse(options.body);
   assert.equal(input.max_completion_tokens, 1800);
   const results = input.messages.filter((message) => message.role === 'tool');
