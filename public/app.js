@@ -616,9 +616,14 @@ async function refreshBudget() {
     if (request !== budgetRequest) return;
     const reserved = data.reservedMicros ? '，含预留或估算 ' + usd(data.reservedMicros) : '';
     const limit = data.limitMicros == null ? '' : ' / ' + usd(data.limitMicros);
-    meter.textContent = '项目用量 ' + usd(data.usedMicros) + limit + reserved;
+    const balance = data.apiRemainingMicros == null ? 'API 余额待配置' : 'API 预估剩余 ' + usd(data.apiRemainingMicros);
+    meter.textContent = '项目用量 ' + usd(data.usedMicros) + limit + reserved + ' · ' + balance;
+    meter.title = '以 OpenAI 账单余额快照为基准，只扣减此 Demo 之后记录的 API 用量。';
   } catch {
-    if (request === budgetRequest) meter.textContent = '项目用量暂不可读';
+    if (request === budgetRequest) {
+      meter.textContent = '项目用量与 API 余额暂不可读';
+      meter.removeAttribute('title');
+    }
   }
 }
 
@@ -963,6 +968,9 @@ elements['project-list'].addEventListener('change', () => {
 });
 
 void initializeProjects();
+setInterval(() => {
+  if (activeProjectId && !document.hidden) void refreshBudget();
+}, 30_000);
 fetch('/api/status').then((response) => response.json()).then(({ configured }) => {
   modelConfigured = configured;
   updateSubmitAction();

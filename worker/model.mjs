@@ -23,6 +23,19 @@ export async function projectUsage(env, projectId) {
   return { usedMicros: row.used, reservedMicros: row.reserved, limitMicros: projectLimit(env) };
 }
 
+export async function estimatedApiBalance(env) {
+  const amount = env.OPENAI_BALANCE_SNAPSHOT_USD ?? '';
+  const snapshotAt = Date.parse(env.OPENAI_BALANCE_SNAPSHOT_AT);
+  const snapshotMicros = Math.round(Number(amount) * 1_000_000);
+  if (!/^\d+(?:\.\d{1,6})?$/.test(amount) || !Number.isSafeInteger(snapshotMicros)
+    || !Number.isFinite(snapshotAt) || snapshotAt <= 0 || snapshotAt > Date.now()) return null;
+  const row = await env.DB.prepare(`
+    SELECT coalesce(sum(micros), 0) AS used
+    FROM model_attempts WHERE recorded_at >= ? AND project_id IS NOT NULL
+  `).bind(snapshotAt).first();
+  return Math.max(0, snapshotMicros - row.used);
+}
+
 async function reserve(env, owner, projectId, requestId, inputEstimate) {
   const limit = projectLimit(env);
   const error = '本项目的剩余金额不足以发出下一次模型请求。已保存的版本仍可打开。';
@@ -35,13 +48,13 @@ async function reserve(env, owner, projectId, requestId, inputEstimate) {
   const id = crypto.randomUUID();
   const reserved = cost(inputEstimate, outputTokens ?? 0);
   const row = await env.DB.prepare(`
-    INSERT INTO model_attempts (id, owner, project_id, micros, request_id, pending)
-    SELECT ?, ?, ?, ?, ?, 1
+    INSERT INTO model_attempts (id, owner, project_id, micros, request_id, pending, recorded_at)
+    SELECT ?, ?, ?, ?, ?, 1, ?
     WHERE (? IS NULL OR (SELECT coalesce(sum(micros), 0) FROM model_attempts WHERE project_id = ?) + ? <= ?)
       AND EXISTS (SELECT 1 FROM projects WHERE id = ? AND owner = ? AND lock_id = ? AND deleted_at IS NULL)
       AND NOT EXISTS (SELECT 1 FROM stopped_builds WHERE project_id = ? AND request_id = ?)
     RETURNING id
-  `).bind(id, owner, projectId, reserved, requestId, limit, projectId, reserved, limit,
+  `).bind(id, owner, projectId, reserved, requestId, Date.now(), limit, projectId, reserved, limit,
     projectId, owner, requestId, projectId, requestId).first();
   if (!row) {
     if (limit !== null) throw new HttpError(429, error);

@@ -28,6 +28,7 @@ sqlite.exec(readFileSync('drizzle/0003_project_budget_and_versions.sql', 'utf8')
 sqlite.exec(readFileSync('drizzle/0004_project_images.sql', 'utf8'));
 sqlite.exec(readFileSync('drizzle/0005_stopped_builds.sql', 'utf8'));
 sqlite.exec(readFileSync('drizzle/0006_project_attachments.sql', 'utf8'));
+sqlite.exec(readFileSync('drizzle/0007_model_attempt_times.sql', 'utf8'));
 assert.equal(sqlite.prepare('SELECT deleted_at FROM projects WHERE id = ?').get('legacy').deleted_at, null);
 assert.deepEqual({ ...sqlite.prepare('SELECT project_id, micros FROM model_attempts WHERE id = ?').get('legacy-usage') },
   { project_id: null, micros: 15 });
@@ -365,7 +366,7 @@ try {
   const budgetRoute = route + '/budget';
   assert.equal((await request(budgetRoute)).status, 404);
   assert.deepEqual(await (await request(budgetRoute, { cookie })).json(),
-    { usedMicros: 5670, reservedMicros: 0, limitMicros: 500000 });
+    { usedMicros: 5670, reservedMicros: 0, limitMicros: 500000, apiRemainingMicros: null });
   const legacyUse = sqlite.prepare('INSERT INTO model_attempts (id, owner, micros) VALUES (?, ?, 1)');
   for (let i = 0; i < 85; i += 1) legacyUse.run('outside-project-' + i, owner);
   const projectUse = sqlite.prepare('INSERT INTO model_attempts (id, owner, project_id, micros) VALUES (?, ?, ?, ?)');
@@ -550,6 +551,22 @@ try {
   assert.equal(afterUnlimited.usedMicros, beforeUnlimited.usedMicros + 315);
   env.ENFORCE_PROJECT_BUDGET = 'true';
   assert.match(await probe(uploadedProject.id), /本项目的剩余金额不足/);
+
+  delete env.ENFORCE_PROJECT_BUDGET;
+  const snapshotAt = Date.now() - 2000;
+  env.OPENAI_BALANCE_SNAPSHOT_AT = new Date(snapshotAt).toISOString();
+  env.OPENAI_BALANCE_SNAPSHOT_USD = '1.00';
+  const datedUse = sqlite.prepare('INSERT INTO model_attempts (id, owner, project_id, micros, recorded_at) VALUES (?, ?, ?, ?, ?)');
+  sqlite.prepare('UPDATE model_attempts SET recorded_at = 0').run();
+  datedUse.run('pre-balance-snapshot', owner, example.id, 300_000, snapshotAt - 1);
+  datedUse.run('other-project-after-snapshot', owner, example.id, 100_000, snapshotAt);
+  assert.match(await probe(uploadedProject.id), /已读取/);
+  const estimate = await (await request(uploadedRoute + '/budget', { cookie })).json();
+  assert.equal(estimate.limitMicros, null);
+  assert.equal(estimate.apiRemainingMicros, 899685);
+  assert.equal((await (await request('/api/projects/' + example.id + '/budget', { cookie })).json()).apiRemainingMicros, 899685);
+  env.OPENAI_BALANCE_SNAPSHOT_USD = '0.10';
+  assert.equal((await (await request(uploadedRoute + '/budget', { cookie })).json()).apiRemainingMicros, 0);
 } finally {
   globalThis.fetch = nativeFetch;
   sqlite.close();

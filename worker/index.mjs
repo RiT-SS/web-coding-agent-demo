@@ -4,7 +4,7 @@ import { attachmentId, downloadAttachment, maxUploadBytes, openAttachment, store
 import { checkProjectScript, runAgent } from './agent.mjs';
 import { describeChanges } from './changes.mjs';
 import { withImages } from './images.mjs';
-import { projectUsage } from './model.mjs';
+import { estimatedApiBalance, projectUsage } from './model.mjs';
 import {
   claimProject, confirmPreview, createProject, deleteProject, getProject, getVersion, HttpError, keepProjectBuild,
   listProjects, listVersions, recordTurn, restoreProject, stagePreview, stopProjectBuild,
@@ -205,7 +205,8 @@ async function routes(request, env, ctx, url, owner) {
     if (action === 'restore' && method === 'POST') return json(await savedPreview(env.DB, id, await restoreProject(env.DB, owner, id)));
     if (action === 'budget' && method === 'GET') {
       await getProject(env.DB, owner, id);
-      return json(await projectUsage(env, id));
+      const [usage, apiRemainingMicros] = await Promise.all([projectUsage(env, id), estimatedApiBalance(env)]);
+      return json({ ...usage, apiRemainingMicros });
     }
     if (method === 'GET' && action?.startsWith('attachments/')) {
       const fileId = action.slice('attachments/'.length);
