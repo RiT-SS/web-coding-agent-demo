@@ -46,7 +46,7 @@ function checkProject(project) {
   return { ok: true };
 }
 
-export async function runAgent({ env, owner, prompt, currentFiles, signal, emit }) {
+export async function runAgent({ env, owner, projectId, prompt, currentFiles, signal, emit }) {
   const project = { ...currentFiles };
   const readExisting = new Set();
   let revision = 0;
@@ -87,7 +87,7 @@ export async function runAgent({ env, owner, prompt, currentFiles, signal, emit 
   }
 
   for (let round = 0; round < maxRounds; round += 1) {
-    const message = await askModel(env, owner, messages, tools, signal);
+    const message = await askModel(env, owner, projectId, messages, tools, signal);
     if (!message.tool_calls?.length) {
       if (revision === 0 && message.content?.trim()) {
         return { files: currentFiles, summary: message.content.trim(), changed: [] };

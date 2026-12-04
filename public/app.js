@@ -3,6 +3,7 @@ const elements = Object.fromEntries([
   'show-preview', 'show-code', 'preview', 'preview-empty', 'preview-error', 'editor',
   'file-list', 'file-source', 'build-status', 'project-list', 'open-example',
   'delete-project', 'delete-dialog', 'delete-description', 'project-feedback', 'project-feedback-text', 'undo-delete',
+  'project-budget', 'show-versions', 'versions', 'version-list', 'version-status', 'version-preview', 'restore-version',
 ].map((id) => [id, document.getElementById(id)]));
 
 const fileNames = ['index.html', 'style.css', 'app.js'];
@@ -18,6 +19,10 @@ let activeProjectId = null;
 let modelConfigured = false;
 let trace;
 let undoProjectId = null;
+let budgetRequest = 0;
+let versionRequest = 0;
+let versionChoices = [];
+let loadedVersion = null;
 
 function addMessage(text, kind = '') {
   elements.intro.hidden = true;
@@ -29,11 +34,11 @@ function addMessage(text, kind = '') {
 }
 
 function showView(view) {
-  const preview = view === 'preview';
-  elements.preview.hidden = !preview;
-  elements.editor.hidden = preview;
-  elements['show-preview'].setAttribute('aria-pressed', String(preview));
-  elements['show-code'].setAttribute('aria-pressed', String(!preview));
+  for (const [name, panel] of [['preview', 'preview'], ['code', 'editor'], ['versions', 'versions']]) {
+    const selected = view === name;
+    elements[panel].hidden = !selected;
+    elements['show-' + name].setAttribute('aria-pressed', String(selected));
+  }
 }
 
 function renderCode() {
@@ -263,6 +268,9 @@ function setBusy(busy) {
   elements['project-list'].disabled = busy || !elements['project-list'].options.length;
   elements['delete-project'].disabled = busy || !activeProjectId;
   elements['undo-delete'].disabled = busy;
+  elements['show-versions'].disabled = busy || !activeProjectId;
+  elements['version-list'].disabled = busy || !versionChoices.length;
+  elements['restore-version'].disabled = busy || !loadedVersion || loadedVersion.current;
 }
 
 async function requestProject(path = '', method = 'GET', body) {
@@ -275,7 +283,101 @@ async function requestProject(path = '', method = 'GET', body) {
   return data;
 }
 
+function usd(micros) {
+  return new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD',
+    minimumFractionDigits: 2, maximumFractionDigits: 4 }).format(micros / 1_000_000);
+}
+
+async function refreshBudget() {
+  const id = activeProjectId;
+  const request = ++budgetRequest;
+  const meter = elements['project-budget'];
+  meter.hidden = !id;
+  if (!id) return;
+  try {
+    const data = await requestProject('/' + id + '/budget');
+    if (request !== budgetRequest) return;
+    const reserved = data.reservedMicros ? '，含预留 ' + usd(data.reservedMicros) : '';
+    meter.textContent = '项目额度 ' + usd(data.usedMicros) + ' / ' + usd(data.limitMicros) + reserved;
+  } catch {
+    if (request === budgetRequest) meter.textContent = '项目额度暂不可读';
+  }
+}
+
+async function loadVersion() {
+  const id = activeProjectId;
+  const revision = Number(elements['version-list'].value);
+  const version = versionChoices.find((item) => item.revision === revision);
+  if (!version) return;
+  const request = ++versionRequest;
+  loadedVersion = null;
+  elements['restore-version'].disabled = true;
+  elements['version-preview'].replaceChildren();
+  elements['version-status'].textContent = '正在打开版本…';
+  try {
+    const saved = await requestProject('/' + id + '/versions/' + revision);
+    if (request !== versionRequest) return;
+    const preview = makePreview(saved.files);
+    preview.element.title = '历史版本预览';
+    elements['version-preview'].append(preview.element);
+    loadedVersion = version;
+    elements['version-status'].textContent = version.current ? '这是当前保存的版本。' : '这是历史预览，可以恢复为当前版本。';
+    elements['restore-version'].disabled = building || version.current;
+  } catch (error) {
+    if (request === versionRequest) elements['version-status'].textContent = error.message;
+  }
+}
+
+async function showVersions() {
+  if (!activeProjectId || building) return;
+  const request = ++versionRequest;
+  const list = elements['version-list'];
+  versionChoices = [];
+  loadedVersion = null;
+  list.replaceChildren();
+  list.disabled = true;
+  elements['restore-version'].disabled = true;
+  elements['version-preview'].replaceChildren();
+  elements['version-status'].textContent = '正在读取已保存的版本…';
+  showView('versions');
+  try {
+    const versions = await requestProject('/' + activeProjectId + '/versions');
+    if (request !== versionRequest) return;
+    versionChoices = versions;
+    if (!versions.length) {
+      elements['version-status'].textContent = '生成第一个可用的网页后，版本会保存在这里。';
+      return;
+    }
+    list.replaceChildren(...versions.map(({ revision, current }) =>
+      new Option((revision === 0 ? '初始版本' : '版本 ' + revision) + (current ? ' · 当前' : ''), revision)));
+    list.disabled = building;
+    await loadVersion();
+  } catch (error) {
+    if (request === versionRequest) elements['version-status'].textContent = error.message;
+  }
+}
+
+async function restoreSelectedVersion() {
+  if (building || !activeProjectId || !loadedVersion || loadedVersion.current) return;
+  setBusy(true);
+  elements['version-status'].textContent = '正在恢复版本…';
+  try {
+    const restored = await requestProject('/' + activeProjectId + '/versions/' + loadedVersion.revision + '/restore', 'POST');
+    showProject(restored);
+    showProjectFeedback('已恢复历史版本。');
+  } catch (error) {
+    elements['version-status'].textContent = error.message;
+  } finally {
+    setBusy(false);
+  }
+}
+
 function showProject(project) {
+  versionRequest += 1;
+  versionChoices = [];
+  loadedVersion = null;
+  elements['version-preview'].replaceChildren();
+  elements['project-budget'].textContent = '';
   activeProjectId = project?.id ?? null;
   if (project && !Array.from(elements['project-list'].options).some(({ value }) => value === project.id)) {
     elements['project-list'].prepend(new Option(project.title, project.id));
@@ -307,6 +409,7 @@ function showProject(project) {
   showPreview(files['index.html'] ? makePreview(files) : null);
   renderCode();
   showView('preview');
+  void refreshBudget();
 }
 
 async function selectProject(path, method) {
@@ -399,6 +502,7 @@ elements.compose.addEventListener('submit', async (event) => {
       lastPreviewFailed ? '预览有错误' : frame ? '预览就绪' : '';
     setBusy(false);
     elements.prompt.focus();
+    void refreshBudget();
   }
 });
 
@@ -416,6 +520,9 @@ elements.intro.querySelectorAll('[data-prompt]').forEach((button) => {
 });
 elements['show-preview'].addEventListener('click', () => showView('preview'));
 elements['show-code'].addEventListener('click', () => showView('code'));
+elements['show-versions'].addEventListener('click', () => void showVersions());
+elements['version-list'].addEventListener('change', () => void loadVersion());
+elements['restore-version'].addEventListener('click', () => void restoreSelectedVersion());
 elements['new-project'].addEventListener('click', () => void selectProject('', 'POST'));
 elements['open-example'].addEventListener('click', () => void selectProject('?example=quote', 'POST'));
 elements['delete-project'].addEventListener('click', () => {

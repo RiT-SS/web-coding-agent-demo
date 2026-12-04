@@ -4,27 +4,46 @@ const model = 'gpt-5.4-mini';
 const maxOutputTokens = 1800;
 const maxBodyBytes = 30_000;
 const siteMicros = 1_000_000;
-const maxSiteCalls = 80;
-const visitorCalls = 20;
+const defaultProjectMicros = 200_000;
 
 function cost(input, output) {
   return Math.ceil(input * 0.75 + output * 4.5);
 }
 
-async function reserve(db, owner, body) {
+function projectLimit(env) {
+  if (env.DEMO_PROJECT_BUDGET_USD == null) return defaultProjectMicros;
+  const amount = Math.round(Number(env.DEMO_PROJECT_BUDGET_USD) * 1_000_000);
+  return Number.isSafeInteger(amount) && amount >= 0 && amount <= siteMicros ? amount : defaultProjectMicros;
+}
+
+export async function projectUsage(env, projectId) {
+  const row = await env.DB.prepare(`
+    SELECT coalesce(sum(micros), 0) AS used,
+      coalesce(sum(CASE WHEN input_tokens IS NULL THEN micros ELSE 0 END), 0) AS reserved
+    FROM model_attempts WHERE project_id = ?
+  `).bind(projectId).first();
+  return { usedMicros: row.used, reservedMicros: row.reserved, limitMicros: projectLimit(env) };
+}
+
+async function reserve(env, owner, projectId, body) {
   const bytes = new TextEncoder().encode(body).byteLength;
   if (bytes > maxBodyBytes) throw new HttpError(400, '本轮代码上下文过长，请缩小修改范围。');
   const id = crypto.randomUUID();
   const estimate = cost(bytes + 1024, maxOutputTokens);
-  const row = await db.prepare(`
-    INSERT INTO model_attempts (id, owner, micros)
-    SELECT ?, ?, ?
-    WHERE (SELECT count(*) FROM model_attempts) < ?
-      AND (SELECT count(*) FROM model_attempts WHERE owner = ?) < ?
+  const row = await env.DB.prepare(`
+    INSERT INTO model_attempts (id, owner, project_id, micros)
+    SELECT ?, ?, ?, ?
+    WHERE (SELECT coalesce(sum(micros), 0) FROM model_attempts WHERE project_id = ?) + ? <= ?
       AND (SELECT coalesce(sum(micros), 0) FROM model_attempts) + ? <= ?
     RETURNING id
-  `).bind(id, owner, estimate, maxSiteCalls, owner, visitorCalls, estimate, siteMicros).first();
-  if (!row) throw new HttpError(429, '生成额度已用完。已有项目和计算器示例仍可打开。');
+  `).bind(id, owner, projectId, estimate, projectId, estimate, projectLimit(env), estimate, siteMicros).first();
+  if (!row) {
+    const usage = await projectUsage(env, projectId);
+    if (usage.usedMicros + estimate > usage.limitMicros) {
+      throw new HttpError(429, '本项目的剩余金额不足以发出下一次模型请求。已保存的版本仍可打开。');
+    }
+    throw new HttpError(429, '全站的剩余金额不足以发出下一次模型请求。已保存的版本仍可打开。');
+  }
   return id;
 }
 
@@ -37,7 +56,7 @@ async function settle(db, id, usage) {
   }
 }
 
-export async function askModel(env, owner, messages, tools, signal) {
+export async function askModel(env, owner, projectId, messages, tools, signal) {
   const body = JSON.stringify({
     model, messages, tools, parallel_tool_calls: false, max_completion_tokens: maxOutputTokens,
     reasoning_effort: 'none', store: false,
@@ -46,7 +65,7 @@ export async function askModel(env, owner, messages, tools, signal) {
   let response;
   let reply;
   try {
-    const id = await reserve(env.DB, owner, body);
+    const id = await reserve(env, owner, projectId, body);
     phase = 'request';
     response = await fetch('https://api.openai.com/v1/chat/completions', {
       method: 'POST',

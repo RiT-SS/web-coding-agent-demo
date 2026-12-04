@@ -16,7 +16,11 @@ sqlite.exec(readFileSync('drizzle/0000_workspace.sql', 'utf8'));
 sqlite.prepare('INSERT INTO projects (id, owner, updated_at) VALUES (?, ?, ?)').run('legacy', 'existing-visitor', 1);
 sqlite.exec(readFileSync('drizzle/0001_project_deletion.sql', 'utf8'));
 sqlite.exec(readFileSync('drizzle/0002_preview_confirmation.sql', 'utf8'));
+sqlite.prepare('INSERT INTO model_attempts (id, owner, micros) VALUES (?, ?, ?)').run('legacy-usage', 'existing-visitor', 15);
+sqlite.exec(readFileSync('drizzle/0003_project_budget_and_versions.sql', 'utf8'));
 assert.equal(sqlite.prepare('SELECT deleted_at FROM projects WHERE id = ?').get('legacy').deleted_at, null);
+assert.deepEqual({ ...sqlite.prepare('SELECT project_id, micros FROM model_attempts WHERE id = ?').get('legacy-usage') },
+  { project_id: null, micros: 15 });
 const DB = { prepare(sql) {
   const query = sqlite.prepare(sql);
   return { bind(...values) {
@@ -46,6 +50,7 @@ assert.match(markup, /Atoms Demo/);
 assert.match(markup, /打开计算器示例/);
 assert.match(markup, />生成网页<\/button>/);
 assert.match(markup, /撤销删除/);
+assert.match(markup, /恢复此版本/);
 assert.equal((await (await request('/api/status')).json()).configured, false);
 const firstResponse = await request('/api/projects', { method: 'POST' });
 const cookie = firstResponse.headers.get('Set-Cookie').split(';')[0];
@@ -74,6 +79,11 @@ globalThis.fetch = async (url, options) => {
   const results = input.messages.filter((message) => message.role === 'tool');
   const step = results.length;
   const prompt = input.messages[1].content;
+  if (prompt.includes('预算探测')) {
+    calls += 1;
+    return Response.json({ choices: [{ message: { content: '已读取。' } }],
+      usage: { prompt_tokens: 120, completion_tokens: 50 } });
+  }
   const name = Object.keys(fixtureFiles)[results.length];
   let action = { name: 'check_project', arguments: '{}' };
   const read = (name) => ({ name: 'read_file', arguments: JSON.stringify({ name }) });
@@ -102,6 +112,7 @@ globalThis.fetch = async (url, options) => {
 };
 try {
   const route = '/api/projects/' + project.id;
+  const versionCount = () => sqlite.prepare('SELECT count(*) AS count FROM project_versions WHERE project_id = ?').get(project.id).count;
   const payload = { projectId: project.id, prompt: '做一个网页', previewConfirmation: true };
   const oldClient = await request('/api/generate', { method: 'POST', cookie,
     payload: { ...payload, previewConfirmation: false } });
@@ -126,8 +137,8 @@ try {
   assert.equal(calls, 6);
   const reopened = await readProject();
   assert.deepEqual(reopened.files, fixtureFiles);
-  assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM project_versions').get().count, 1);
-  assert.equal(sqlite.prepare('SELECT SUM(micros) AS total FROM model_attempts').get().total, 1890);
+  assert.equal(versionCount(), 1);
+  assert.equal(sqlite.prepare('SELECT SUM(micros) AS total FROM model_attempts').get().total, 1905);
 
   const editResponse = await request('/api/generate', { method: 'POST', cookie, payload: { ...payload, prompt: '修改标题' } });
   const edit = (await eventList(editResponse)).at(-1);
@@ -150,11 +161,39 @@ try {
   const failed = await request('/api/generate', { method: 'POST', cookie, payload: { ...payload, prompt: '不可恢复' } });
   assert.match(await failed.text(), /本轮构建未能完成/);
   assert.deepEqual((await readProject()).files, updatedFiles);
-  assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM project_versions').get().count, 2);
-  sqlite.prepare('INSERT INTO model_attempts (id, owner, micros) VALUES (?, ?, ?)').run('reserved_budget', 'other', 1_000_000);
-  const capped = await request('/api/generate', { method: 'POST', cookie, payload });
-  assert.match(await capped.text(), /生成额度已用完/);
+  assert.equal(versionCount(), 2);
   assert.equal(calls, 18);
+  const versions = await (await request(route + '/versions', { cookie })).json();
+  assert.deepEqual(versions, [{ revision: 2, current: true }, { revision: 1, current: false }]);
+  assert.equal((await request(route + '/versions/1')).status, 404);
+  assert.deepEqual((await (await request(route + '/versions/1', { cookie })).json()).files, fixtureFiles);
+  const restoration = await (await request(route + '/versions/1/restore', { method: 'POST', cookie })).json();
+  assert.deepEqual(restoration.files, fixtureFiles);
+  assert.deepEqual((await (await request(route + '/versions/2', { cookie })).json()).files, updatedFiles);
+  assert.equal(versionCount(), 3);
+  assert.deepEqual((await (await request('/api/projects/' + example.id + '/versions', { cookie })).json()),
+    [{ revision: 0, current: true }]);
+
+  const owner = cookie.split('=')[1];
+  const budgetRoute = route + '/budget';
+  assert.equal((await request(budgetRoute)).status, 404);
+  assert.deepEqual(await (await request(budgetRoute, { cookie })).json(),
+    { usedMicros: 5670, reservedMicros: 0, limitMicros: 200000 });
+  const legacyUse = sqlite.prepare('INSERT INTO model_attempts (id, owner, micros) VALUES (?, ?, 1)');
+  for (let i = 0; i < 85; i += 1) legacyUse.run('outside-project-' + i, owner);
+  const projectUse = sqlite.prepare('INSERT INTO model_attempts (id, owner, project_id, micros) VALUES (?, ?, ?, ?)');
+  for (let i = 0; i < 25; i += 1) projectUse.run('inside-project-' + i, owner, project.id, 1);
+  const probe = async (projectId) => (await request('/api/generate', { method: 'POST', cookie,
+    payload: { ...payload, projectId, prompt: '预算探测' } })).text();
+  assert.match(await probe(project.id), /已读取/);
+  assert.equal(calls, 19);
+  projectUse.run('project_limit', owner, project.id, 190000);
+  assert.match(await probe(project.id), /本项目的剩余金额不足/);
+  assert.match(await probe(example.id), /已读取/);
+  assert.equal(calls, 20);
+  sqlite.prepare('INSERT INTO model_attempts (id, owner, micros) VALUES (?, ?, ?)').run('reserved_budget', 'other', 1_000_000);
+  assert.match(await probe(example.id), /全站的剩余金额不足/);
+  assert.equal(calls, 20);
   assert.equal((await request('/api/projects/' + example.id, { cookie })).status, 200);
 
   assert.equal((await request(route, { method: 'DELETE' })).status, 404);
@@ -168,14 +207,14 @@ try {
   const projects = await (await request('/api/projects', { cookie })).json();
   assert.ok(projects.every(({ id }) => id !== project.id));
   assert.equal((await request('/api/generate', { method: 'POST', cookie, payload })).status, 404);
-  assert.equal(calls, 18);
+  assert.equal(calls, 20);
   assert.equal((await request(route + '/restore', { method: 'POST' })).status, 404);
   const recovered = await (await request(route + '/restore', { method: 'POST', cookie })).json();
-  assert.deepEqual(recovered.files, updatedFiles);
-  assert.equal(recovered.turns.length, 5);
-  assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM project_versions').get().count, 2);
+  assert.deepEqual(recovered.files, fixtureFiles);
+  assert.equal(recovered.turns.length, 7);
+  assert.equal(versionCount(), 3);
 } finally {
   globalThis.fetch = nativeFetch;
   sqlite.close();
 }
-console.log('Verified required reads before edits, persistent change excerpts, preview acceptance and rejection, previous version preservation, visitor isolation, deletion, undo and limits. No paid calls.');
+console.log('Verified saved version preview and restoration, per-project monetary limits after 24 project calls and 80 site calls, legacy spend, independent project budgets and old workflow regressions. No paid calls.');

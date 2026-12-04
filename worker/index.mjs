@@ -2,8 +2,9 @@ import { assets } from 'site:assets';
 import example from './example.json';
 import { runAgent } from './agent.mjs';
 import { describeChanges } from './changes.mjs';
+import { projectUsage } from './model.mjs';
 import {
-  claimProject, confirmPreview, createProject, deleteProject, getProject, HttpError, listProjects,
+  claimProject, confirmPreview, createProject, deleteProject, getProject, getVersion, HttpError, listProjects, listVersions,
   recordTurn, restoreProject, stagePreview,
 } from './store.mjs';
 
@@ -62,7 +63,7 @@ function streamBuild(env, ctx, owner, prompt, project) {
       }
       ctx.waitUntil((async () => {
         try {
-          const result = await runAgent({ env, owner, prompt, currentFiles: project.files,
+          const result = await runAgent({ env, owner, projectId: project.id, prompt, currentFiles: project.files,
             signal: AbortSignal.timeout(112_000), emit });
           const turn = { prompt, events, summary: result.summary, changed: result.changed };
           if (result.changed.length) {
@@ -90,6 +91,17 @@ function streamBuild(env, ctx, owner, prompt, project) {
   return new Response(output, { headers: { 'Content-Type': 'application/x-ndjson; charset=utf-8', 'Cache-Control': 'no-store' } });
 }
 
+async function restoreVersion(db, owner, id, revision) {
+  const version = await getVersion(db, owner, id, revision);
+  const project = await claimProject(db, owner, id);
+  const changed = Object.keys(version.files).filter((name) => project.files[name] !== version.files[name]);
+  await recordTurn(db, owner, project, {
+    prompt: '恢复版本 ' + revision, events: [], summary: '已恢复选中的版本。', changed,
+    changes: describeChanges(project.files, version.files, changed),
+  }, version);
+  return getProject(db, owner, id);
+}
+
 async function routes(request, env, ctx, url, owner) {
   const { method } = request;
   const path = url.pathname;
@@ -110,7 +122,7 @@ async function routes(request, env, ctx, url, owner) {
     if (method === 'POST') return json(await createProject(env.DB, owner,
       url.searchParams.get('example') === 'quote' ? example : null), 201);
   }
-  const match = /^\/api\/projects\/([^/]+)(?:\/(restore|preview-result))?$/.exec(path);
+  const match = /^\/api\/projects\/([^/]+)(?:\/(.*))?$/.exec(path);
   if (match && idPattern.test(match[1])) {
     const [, id, action] = match;
     if (!action && method === 'GET') return json(await getProject(env.DB, owner, id));
@@ -119,6 +131,14 @@ async function routes(request, env, ctx, url, owner) {
       return json({ deleted: true });
     }
     if (action === 'restore' && method === 'POST') return json(await restoreProject(env.DB, owner, id));
+    if (action === 'budget' && method === 'GET') {
+      await getProject(env.DB, owner, id);
+      return json(await projectUsage(env, id));
+    }
+    if (action === 'versions' && method === 'GET') return json(await listVersions(env.DB, owner, id));
+    const version = /^versions\/(\d{1,9})(\/restore)?$/.exec(action ?? '');
+    if (version && !version[2] && method === 'GET') return json(await getVersion(env.DB, owner, id, Number(version[1])));
+    if (version?.[2] && method === 'POST') return json(await restoreVersion(env.DB, owner, id, Number(version[1])));
     if (action === 'preview-result' && method === 'POST') {
       const data = await readJson(request);
       if (!idPattern.test(data?.buildId ?? '') || typeof data?.accepted !== 'boolean') {

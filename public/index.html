@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>网页工坊 · Atoms Demo</title>
-  <link rel="stylesheet" href="/styles.css?v=preview-confirmation">
-  <script type="module" src="/app.js?v=preview-confirmation"></script>
+  <link rel="stylesheet" href="/styles.css?v=project-versions">
+  <script type="module" src="/app.js?v=project-versions"></script>
 </head>
 <body>
   <header class="topbar">
@@ -34,7 +34,10 @@
       <form id="compose" class="compose">
         <label for="prompt" class="visually-hidden">描述你想做的网页</label>
         <textarea id="prompt" rows="3" maxlength="2500" placeholder="例如，做一个能按人数分摊的费用计算器…" required></textarea>
-        <div class="compose-footer"><span class="muted">Ctrl + Enter 发送</span><button id="submit" type="submit" disabled>生成网页</button></div>
+        <div class="compose-footer">
+          <div class="compose-meta"><span id="project-budget" class="muted" role="status" hidden></span><span class="muted">Ctrl + Enter 发送</span></div>
+          <button id="submit" type="submit" disabled>生成网页</button>
+        </div>
       </form>
     </section>
     <section class="panel artifact" aria-label="项目产物">
@@ -42,6 +45,7 @@
         <div class="views" aria-label="项目视图">
           <button id="show-preview" aria-controls="preview" aria-pressed="true" type="button">预览</button>
           <button id="show-code" aria-controls="editor" aria-pressed="false" type="button">源码</button>
+          <button id="show-versions" aria-controls="versions" aria-pressed="false" type="button" disabled>版本</button>
         </div>
         <span id="build-status" class="muted" role="status"></span>
       </div>
@@ -56,6 +60,15 @@
       <div id="editor" class="editor" hidden>
         <nav id="file-list" aria-label="项目文件"></nav>
         <pre id="file-source" tabindex="0">生成网页后可查看源码。</pre>
+      </div>
+      <div id="versions" class="versions" hidden>
+        <div class="versions-toolbar">
+          <label for="version-list" class="visually-hidden">选择历史版本</label>
+          <select id="version-list" disabled></select>
+          <button id="restore-version" type="button" disabled>恢复此版本</button>
+        </div>
+        <div id="version-status" class="muted" role="status"></div>
+        <div id="version-preview" class="version-preview"></div>
       </div>
     </section>
   </main>

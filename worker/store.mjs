@@ -30,6 +30,27 @@ export async function getProject(db, owner, id) {
   return decode(project);
 }
 
+export async function listVersions(db, owner, id) {
+  await getProject(db, owner, id);
+  const { results } = await db.prepare(`
+    SELECT v.revision FROM project_versions v
+    JOIN projects p ON p.id = v.project_id
+    WHERE p.id = ? AND p.owner = ? AND p.deleted_at IS NULL
+    ORDER BY v.revision DESC
+  `).bind(id, owner).all();
+  return results.map(({ revision }, index) => ({ revision, current: index === 0 }));
+}
+
+export async function getVersion(db, owner, id, revision) {
+  const row = await db.prepare(`
+    SELECT v.revision, v.files FROM project_versions v
+    JOIN projects p ON p.id = v.project_id
+    WHERE p.id = ? AND p.owner = ? AND p.deleted_at IS NULL AND v.revision = ?
+  `).bind(id, owner, revision).first();
+  if (!row) throw new HttpError(404, '找不到这个版本。');
+  return { revision: row.revision, files: JSON.parse(row.files) };
+}
+
 export async function createProject(db, owner, example) {
   const id = crypto.randomUUID();
   const row = await db.prepare(`
