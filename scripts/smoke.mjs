@@ -87,7 +87,7 @@ let imageDownloads = 0;
 globalThis.fetch = async (url, options) => {
   if (url instanceof URL && url.hostname === 'commons.wikimedia.org') {
     imageSearches += 1;
-    assert.equal(options.redirect, 'error');
+    assert.equal(options.redirect, 'manual');
     assert.equal(url.pathname, '/w/api.php');
     assert.equal(url.searchParams.get('gsrsearch'), 'wooden crate filetype:bitmap');
     const entry = (pageid, thumburl, license) => ({ pageid, title: `File:Tile ${pageid}.png`, index: pageid,
@@ -99,7 +99,7 @@ globalThis.fetch = async (url, options) => {
   }
   if (url instanceof URL && url.href === imageUrl) {
     imageDownloads += 1;
-    assert.equal(options.redirect, 'error');
+    assert.equal(options.redirect, 'manual');
     return new Response(Buffer.from(samplePng, 'base64'), { headers: { 'Content-Type': 'image/png' } });
   }
   assert.equal(url, 'https://api.openai.com/v1/chat/completions');

@@ -48,12 +48,12 @@ function readHit(page) {
 }
 
 async function fetchBounded(url, limit, signal) {
-  const response = await fetch(url, { redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]),
+  const response = await fetch(url, { redirect: 'manual', signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]),
     headers: { 'Api-User-Agent': userAgent, 'User-Agent': userAgent } });
   const length = Number(response.headers.get('Content-Length'));
   if (!response.ok || length > limit || !response.body) {
     await response.body?.cancel();
-    throw new Error('素材源没有返回可用内容');
+    throw new Error('素材源没有返回可用内容 (HTTP ' + response.status + ')');
   }
   const bytes = new Uint8Array(limit);
   let size = 0;

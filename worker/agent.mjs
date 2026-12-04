@@ -88,14 +88,18 @@ export async function runAgent({ env, owner, projectId, prompt, currentFiles, si
     const terms = [...new Set(queries.map((value) => value.trim()))];
     const matches = await Promise.allSettled(terms.map((term) => searchImages(term, signal)));
     const groups = matches.map((entry, index) => {
-      if (entry.status === 'rejected') return { query: terms[index], images: [], error: '素材源暂不可用' };
+      if (entry.status === 'rejected') {
+        console.warn('Image search failed:', entry.reason?.name, String(entry.reason?.message).slice(0, 160));
+        return { query: terms[index], images: [], error: '素材源暂不可用' };
+      }
       return { query: terms[index], images: entry.value.map((hit) => {
         searchResults.set(hit.credit.id, hit);
         const { id, title, license } = hit.credit;
         return { id, title, license, width: hit.width, height: hit.height };
       }) };
     });
-    return { groups, imageCount: groups.reduce((count, group) => count + group.images.length, 0) };
+    const imageCount = groups.reduce((count, group) => count + group.images.length, 0);
+    return { groups, imageCount, ...(groups.every(({ error }) => error) ? { error: '素材源暂不可用' } : {}) };
   }
 
   async function importImages(ids) {
@@ -108,7 +112,10 @@ export async function runAgent({ env, owner, projectId, prompt, currentFiles, si
     const failures = [];
     const images = [];
     for (const [index, entry] of matches.entries()) {
-      if (entry.status === 'rejected') failures.push(selected[index]);
+      if (entry.status === 'rejected') {
+        console.warn('Image import failed:', entry.reason?.name, String(entry.reason?.message).slice(0, 160));
+        failures.push(selected[index]);
+      }
       else {
         projectImages.set(entry.value.id, entry.value);
         images.push(describeImage(entry.value));
