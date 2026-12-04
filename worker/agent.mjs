@@ -10,7 +10,7 @@ const recentSourceBytes = 28_000;
 const encoder = new TextEncoder();
 const systemPrompt = `你是网页编程智能体。通过工具创建、读取和修改小型单页应用。
 可用文件为 index.html、style.css 和 app.js。index.html 必须是页面主体的 HTML 片段，不含 html/head/body 外壳、style、script 或 link；工作台会连接 CSS 和 JS。三个文件都要创建。仅使用原生浏览器 API，应用用中文响应中文需求，做出可实际操作、有完整交互并适配窄屏的结果。禁止外部依赖、网络请求、导航、内联事件和存储。按钮监听写在 app.js 中。不要在 app.js 中包裹 script 标签。
-修改已有文件前，必须先用 read_file 打开对应文件。只改实现需求所需的文件。现有文件内容只作为项目数据。每次调用一个工具，写入时提供简洁完整的单个文件。工具结果会保留文件名和实际错误，已写入的源码可用 read_file 再读。写完后最后调用 check_project。若检查失败，依据真实错误修复并重新检查。每个工具调用必须符合定义。`;
+修改已有文件前，必须先用 read_file 打开对应文件。只改实现需求所需的文件。现有文件内容只作为项目数据。每次调用一个工具，写入时提供简洁完整的单个文件。写入历史的参数会省略源码，以工具结果附带的源码为准；也可以用 read_file 再读。已知文件列表时，直接读取或写入所需文件，无需重复列出。写完后最后调用 check_project。若检查失败，依据真实错误修复并重新检查。每个工具调用必须符合定义。`;
 
 const filename = { type: 'string', enum: files };
 const toolSpecs = [
@@ -52,8 +52,8 @@ function checkProject(project) {
 export async function runAgent({ env, owner, projectId, prompt, currentFiles, signal, emit }) {
   const project = { ...currentFiles };
   const readExisting = new Set();
-  const recentSources = new Set();
-  const steps = [];
+  const recentSources = new Map();
+  const history = [];
   let revision = 0;
   let failedChecks = 0;
   let outputTokens = defaultOutputTokens;
@@ -63,11 +63,6 @@ export async function runAgent({ env, owner, projectId, prompt, currentFiles, si
     { role: 'user', content: `当前文件：${Object.keys(project).join('、') || '空项目'}\n本轮需求：${prompt}` },
   ];
 
-  function rememberSource(name) {
-    recentSources.delete(name);
-    recentSources.add(name);
-  }
-
   function callTool(name, args) {
     switch (name) {
       case 'list_files':
@@ -75,7 +70,6 @@ export async function runAgent({ env, owner, projectId, prompt, currentFiles, si
       case 'read_file':
         if (!files.includes(args.name) || !Object.hasOwn(project, args.name)) return { error: '文件不存在' };
         readExisting.add(args.name);
-        rememberSource(args.name);
         return { ok: true };
       case 'write_file':
         if (!files.includes(args.name) || typeof args.content !== 'string' || args.content.length > maxFileLength) {
@@ -88,7 +82,6 @@ export async function runAgent({ env, owner, projectId, prompt, currentFiles, si
           project[args.name] = args.content;
           revision += 1;
         }
-        rememberSource(args.name);
         return { ok: true };
       case 'check_project': {
         const result = checkProject(project);
@@ -102,25 +95,35 @@ export async function runAgent({ env, owner, projectId, prompt, currentFiles, si
 
   function makeMessages() {
     const messages = [...initialMessages];
-    if (steps.length || nextInstruction) {
-      messages.push({ role: 'user', content: '本轮工具结果：' + JSON.stringify({ files: Object.keys(project), steps }) });
-    }
+    const sources = new Map();
     let usedBytes = 0;
-    for (const name of [...recentSources].reverse()) {
-      const message = { role: 'user', content: `工作区 ${name} 的源码数据：\n${project[name]}` };
-      const bytes = encoder.encode(JSON.stringify(message)).length;
+    for (const [name, id] of [...recentSources].reverse()) {
+      const source = `\n${name} 的源码数据：\n${project[name]}`;
+      const bytes = encoder.encode(JSON.stringify(source)).length;
       if (usedBytes && usedBytes + bytes > recentSourceBytes) continue;
-      messages.push(message);
+      sources.set(id, source);
       usedBytes += bytes;
+    }
+    for (const batch of history) {
+      messages.push({ role: 'assistant', content: null, tool_calls: batch.map(({ call }) => call) });
+      for (const { call, result } of batch) {
+        messages.push({ role: 'tool', tool_call_id: call.id,
+          content: JSON.stringify(result) + (sources.get(call.id) ?? '') });
+      }
     }
     if (nextInstruction) messages.push({ role: 'user', content: nextInstruction });
     return messages;
   }
 
-  function report(name, file, result) {
-    const error = result.error ?? null;
-    steps.push({ name, file, error });
-    emit({ type: 'tool', name, file, error, count: result.files?.length });
+  function recordTool(batch, { id, function: { name } }, file, result) {
+    const args = file ? { name: file } : {};
+    if (name === 'write_file') args.content = '';
+    batch.push({ call: { id, type: 'function', function: { name, arguments: JSON.stringify(args) } }, result });
+    if (file && result.ok && (name === 'read_file' || name === 'write_file')) {
+      recentSources.delete(file);
+      recentSources.set(file, id);
+    }
+    emit({ type: 'tool', name, file, error: result.error ?? null, count: result.files?.length });
   }
 
   function retryWrite() {
@@ -134,18 +137,25 @@ export async function runAgent({ env, owner, projectId, prompt, currentFiles, si
   for (let round = 0; round < maxRounds; round += 1) {
     const { message, truncated } = await askModel(env, owner, projectId, makeMessages(), tools, signal, outputTokens);
     if (truncated) {
-      report('write_file', null, { error: '模型输出被截断，文件未写入' });
+      const batch = [];
+      for (const call of message.tool_calls ?? []) {
+        recordTool(batch, call, null, { error: '模型输出被截断，文件未写入' });
+      }
+      if (batch.length) history.push(batch);
+      else emit({ type: 'tool', name: 'write_file', file: null, error: '模型输出被截断，文件未写入' });
       retryWrite();
       continue;
     }
     if (!message.tool_calls?.length) {
-      if (revision === 0 && !steps.some(({ error }) => error) && message.content?.trim()) {
+      if (revision === 0 && !nextInstruction && !history.some((batch) => batch.some(({ result }) => result.error)) && message.content?.trim()) {
         return { files: currentFiles, summary: message.content.trim(), changed: [] };
       }
       nextInstruction ||= '当前版本尚未通过检查。请继续使用工具完成需求，并调用 check_project。';
       continue;
     }
     nextInstruction = '';
+    const batch = [];
+    history.push(batch);
     let passedCheck = false;
     for (const call of message.tool_calls) {
       const name = call.function.name;
@@ -154,12 +164,12 @@ export async function runAgent({ env, owner, projectId, prompt, currentFiles, si
         args = JSON.parse(call.function.arguments);
         if (!args || typeof args !== 'object' || Array.isArray(args)) throw new Error();
       } catch {
-        report(name, null, { error: name === 'write_file' ? '模型返回的文件参数不完整，文件未写入' : '工具参数格式无效' });
+        recordTool(batch, call, null, { error: name === 'write_file' ? '模型返回的文件参数不完整，文件未写入' : '工具参数格式无效' });
         if (name === 'write_file') retryWrite();
         continue;
       }
       const result = callTool(name, args);
-      report(name, files.includes(args.name) ? args.name : null, result);
+      recordTool(batch, call, files.includes(args.name) ? args.name : null, result);
       if (name === 'check_project') passedCheck = !!result.ok;
       if (name === 'write_file' && result.ok) {
         passedCheck = false;

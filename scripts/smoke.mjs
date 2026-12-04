@@ -77,8 +77,7 @@ globalThis.fetch = async (url, options) => {
   assert.equal(url, 'https://api.openai.com/v1/chat/completions');
   assert.equal(options.redirect, 'manual');
   const input = JSON.parse(options.body);
-  const trace = input.messages.find((message) => message.content.startsWith('本轮工具结果：'));
-  const results = trace ? JSON.parse(trace.content.slice('本轮工具结果：'.length)).steps : [];
+  const results = input.messages.filter((message) => message.role === 'tool');
   const step = results.length;
   const prompt = input.messages[1].content;
   if (prompt.includes('预算探测')) {
@@ -101,7 +100,7 @@ globalThis.fetch = async (url, options) => {
       action = { name: 'write_file', arguments: '{"name":"app.js","content":"' + discardedOutput };
       if (!failsTwice) finishReason = 'length';
     } else if (step === 3) {
-      assert.ok(input.messages.some(({ content }) => content.includes(fixtureFiles['index.html'])));
+      assert.ok(results.some(({ content }) => content.includes(fixtureFiles['index.html'])));
       action = write('app.js', longScript);
     }
   } else if (prompt.includes('不可恢复')) {
@@ -110,7 +109,7 @@ globalThis.fetch = async (url, options) => {
   } else if (prompt.includes('修改标题')) {
     if (step === 0 || step === 2) action = write('app.js', editedScript);
     if (step === 1) {
-      assert.match(results.at(-1).error, /read_file/);
+      assert.match(JSON.parse(results.at(-1).content).error, /read_file/);
       action = read('app.js');
     }
   } else if (prompt.includes('预览启动失败')) {
@@ -119,7 +118,7 @@ globalThis.fetch = async (url, options) => {
   } else if (name) {
     action = write(name, name === 'style.css' ? missingCss : fixtureFiles[name]);
   } else if (results.length === 4) {
-    assert.match(results.at(-1).error, /未提供的本地文件.*missing\.png/);
+    assert.match(JSON.parse(results.at(-1).content).error, /未提供的本地文件.*missing\.png/);
     action = write('style.css', fixtureFiles['style.css']);
   }
   calls += 1;
