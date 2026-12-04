@@ -86,6 +86,7 @@ assert.match(example.files['index.html'], /人均金额/);
 assert.equal((await request('/api/generate', { method: 'POST', cookie, payload: { projectId: project.id, prompt: '生成示例' } })).status, 503);
 
 env.OPENAI_API_KEY = 'local-test-key';
+env.ENFORCE_PROJECT_BUDGET = 'true';
 const fixtureFiles = { 'index.html': '<main><h1>示例</h1></main>', 'style.css': 'h1 { color: green; }', 'app.js': 'document.title = "示例";' };
 const nativeFetch = globalThis.fetch;
 let calls = 0;
@@ -141,7 +142,11 @@ globalThis.fetch = async (url, options) => {
   assert.equal(options.redirect, 'manual');
   const input = JSON.parse(options.body);
   assert.equal(input.stream_options.include_usage, true);
-  assert.ok(input.max_completion_tokens > 5500 && input.max_completion_tokens < 112_000);
+  if (env.ENFORCE_PROJECT_BUDGET === 'true') {
+    assert.ok(input.max_completion_tokens > 5500 && input.max_completion_tokens < 112_000);
+  } else {
+    assert.ok(!Object.hasOwn(input, 'max_completion_tokens'));
+  }
   const results = input.messages.filter((message) => message.role === 'tool' && !message.tool_call_id.startsWith('mode_'));
   const step = results.length;
   const requestText = (message) => Array.isArray(message.content) ? message.content[0]?.text : message.content;
@@ -534,6 +539,17 @@ try {
   const repeated = await eventList(await request('/api/generate', { method: 'POST', cookie,
     payload: { ...payload, projectId: uploadedProject.id, prompt: '重新读取附件测试：重新打开刚才的截图。' } }));
   assert.equal(repeated.at(-1).summary, '重新看过这张截图。');
+
+  projectUse.run('over_paused_limit', owner, uploadedProject.id, 600_000);
+  delete env.ENFORCE_PROJECT_BUDGET;
+  const beforeUnlimited = await (await request(uploadedRoute + '/budget', { cookie })).json();
+  assert.equal(beforeUnlimited.limitMicros, null);
+  assert.ok(beforeUnlimited.usedMicros > 500_000);
+  assert.match(await probe(uploadedProject.id), /已读取/);
+  const afterUnlimited = await (await request(uploadedRoute + '/budget', { cookie })).json();
+  assert.equal(afterUnlimited.usedMicros, beforeUnlimited.usedMicros + 315);
+  env.ENFORCE_PROJECT_BUDGET = 'true';
+  assert.match(await probe(uploadedProject.id), /本项目的剩余金额不足/);
 } finally {
   globalThis.fetch = nativeFetch;
   sqlite.close();

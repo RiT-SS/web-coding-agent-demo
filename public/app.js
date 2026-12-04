@@ -615,9 +615,10 @@ async function refreshBudget() {
     const data = await requestProject('/' + id + '/budget');
     if (request !== budgetRequest) return;
     const reserved = data.reservedMicros ? '，含预留或估算 ' + usd(data.reservedMicros) : '';
-    meter.textContent = '项目额度 ' + usd(data.usedMicros) + ' / ' + usd(data.limitMicros) + reserved;
+    const limit = data.limitMicros == null ? '' : ' / ' + usd(data.limitMicros);
+    meter.textContent = '项目用量 ' + usd(data.usedMicros) + limit + reserved;
   } catch {
-    if (request === budgetRequest) meter.textContent = '项目额度暂不可读';
+    if (request === budgetRequest) meter.textContent = '项目用量暂不可读';
   }
 }
 

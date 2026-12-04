@@ -10,34 +10,44 @@ function cost(input, output) {
   return Math.ceil(input * inputMicros + output * outputMicros);
 }
 
+function projectLimit(env) {
+  return env.ENFORCE_PROJECT_BUDGET === 'true' ? projectMicros : null;
+}
+
 export async function projectUsage(env, projectId) {
   const row = await env.DB.prepare(`
     SELECT coalesce(sum(micros), 0) AS used,
       coalesce(sum(CASE WHEN input_tokens IS NULL THEN micros ELSE 0 END), 0) AS reserved
     FROM model_attempts WHERE project_id = ?
   `).bind(projectId).first();
-  return { usedMicros: row.used, reservedMicros: row.reserved, limitMicros: projectMicros };
+  return { usedMicros: row.used, reservedMicros: row.reserved, limitMicros: projectLimit(env) };
 }
 
 async function reserve(env, owner, projectId, requestId, inputEstimate) {
-  const usage = await projectUsage(env, projectId);
-  const remaining = projectMicros - usage.usedMicros;
-  const outputTokens = Math.floor((remaining - cost(inputEstimate, 0)) / outputMicros);
+  const limit = projectLimit(env);
   const error = '本项目的剩余金额不足以发出下一次模型请求。已保存的版本仍可打开。';
-  if (outputTokens < 1) throw new HttpError(429, error);
+  let outputTokens = null;
+  if (limit !== null) {
+    const { usedMicros } = await projectUsage(env, projectId);
+    outputTokens = Math.floor((limit - usedMicros - cost(inputEstimate, 0)) / outputMicros);
+    if (outputTokens < 1) throw new HttpError(429, error);
+  }
   const id = crypto.randomUUID();
-  const reserved = cost(inputEstimate, outputTokens);
+  const reserved = cost(inputEstimate, outputTokens ?? 0);
   const row = await env.DB.prepare(`
     INSERT INTO model_attempts (id, owner, project_id, micros, request_id, pending)
     SELECT ?, ?, ?, ?, ?, 1
-    WHERE (SELECT coalesce(sum(micros), 0) FROM model_attempts WHERE project_id = ?) + ? <= ?
+    WHERE (? IS NULL OR (SELECT coalesce(sum(micros), 0) FROM model_attempts WHERE project_id = ?) + ? <= ?)
       AND EXISTS (SELECT 1 FROM projects WHERE id = ? AND owner = ? AND lock_id = ? AND deleted_at IS NULL)
       AND NOT EXISTS (SELECT 1 FROM stopped_builds WHERE project_id = ? AND request_id = ?)
     RETURNING id
-  `).bind(id, owner, projectId, reserved, requestId, projectId, reserved, projectMicros,
+  `).bind(id, owner, projectId, reserved, requestId, limit, projectId, reserved, limit,
     projectId, owner, requestId, projectId, requestId).first();
-  if (!row) throw new HttpError(429, error);
-  return { id, outputTokens, reserved };
+  if (!row) {
+    if (limit !== null) throw new HttpError(429, error);
+    throw new HttpError(409, '本轮生成已结束，请重新发送。');
+  }
+  return { id, outputTokens };
 }
 
 async function readCompletion(response, updates, signal) {
@@ -110,9 +120,9 @@ async function settle(db, reservation, updates, inputEstimate) {
   } else if (!updates.dispatched || updates.rejected) {
     await db.prepare('DELETE FROM model_attempts WHERE id = ?').bind(reservation.id).run();
   } else {
-    const estimated = cost(inputEstimate, Math.min(reservation.outputTokens, updates.outputBytes));
+    const outputEstimate = Math.min(reservation.outputTokens ?? Infinity, updates.outputBytes);
     await db.prepare('UPDATE model_attempts SET micros = ?, pending = 0 WHERE id = ?')
-      .bind(Math.min(reservation.reserved, estimated), reservation.id).run();
+      .bind(cost(inputEstimate, outputEstimate), reservation.id).run();
   }
 }
 
@@ -127,6 +137,7 @@ export async function askModel(env, owner, projectId, requestId, messages, tools
     ? { ...message, content: message.content.filter(({ type }) => type === 'text') } : message);
   const inputEstimate = encoder.encode(JSON.stringify({ ...payload, messages: textMessages })).byteLength + 1024 + attachmentTokens;
   const reservation = await reserve(env, owner, projectId, requestId, inputEstimate);
+  if (reservation.outputTokens !== null) payload.max_completion_tokens = reservation.outputTokens;
   const updates = { dispatched: false, rejected: false, outputBytes: 0, usage: null };
   try {
     signal.throwIfAborted();
@@ -134,7 +145,7 @@ export async function askModel(env, owner, projectId, requestId, messages, tools
     const response = await fetch('https://api.openai.com/v1/chat/completions', {
       method: 'POST',
       headers: { Authorization: 'Bearer ' + env.OPENAI_API_KEY, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ...payload, max_completion_tokens: reservation.outputTokens }), signal, redirect: 'manual',
+      body: JSON.stringify(payload), signal, redirect: 'manual',
     });
     if (!response.ok) {
       updates.rejected = response.status >= 400 && response.status < 500;
